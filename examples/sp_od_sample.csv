@@ -1,0 +1,4 @@
+Source SharePoint URL,Target GUser,Target Drive FolderID,Source Folder Path,Target Custom Folder Path
+https://example-my.sharepoint.com/personal/terry_acme_com,terry@contoso.com,,,Projects/2026
+https://example-my.sharepoint.com/personal/john_acme_com,john@contoso.com,AABc25J3DzFb,Folder1,
+https://example.sharepoint.com/sites/Engineering,mig-admin@contoso.com,0ABcDeFgHiJkLmNoP,,

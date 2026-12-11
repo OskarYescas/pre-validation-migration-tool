@@ -1,0 +1,300 @@
+"""Unit tests for UI report filtering, sliced exports, JSON reload, and CSV templates."""
+
+from __future__ import annotations
+
+import csv
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from validator.core.csv_engine import parse_and_validate_csv
+from validator.core.models import (
+    Finding,
+    IssueCode,
+    RowResult,
+    Severity,
+    Side,
+    ValidationReport,
+    Workload,
+)
+from validator.core.report import write_reports
+from validator_ui.report_export import (
+    compute_report_overview,
+    export_clean_pass_csv,
+    export_failures_csv,
+    filter_report_rows,
+    load_report_from_json,
+    merge_revalidation_report,
+)
+from validator_ui.setup_guides import (
+    CSV_TEMPLATES,
+    DWD_SCOPES_COMMA_SEPARATED,
+    ENTRA_PERMISSIONS_CLIPBOARD,
+    REQUIRED_GCP_SERVICE_IDS,
+    build_gcp_cloudshell_script,
+    export_csv_template,
+)
+
+
+class ReportExportAndGuidesTests(unittest.TestCase):
+    def _sample_report(self) -> ValidationReport:
+        report = ValidationReport(workload=Workload.MCCT, csv_path="users.csv")
+        report.global_findings.append(
+            Finding(
+                code=IssueCode.PERMISSION_MISSING,
+                severity=Severity.WARNING,
+                side=Side.CONNECTION,
+                message="Optional Tasks.Read.All role not granted.",
+                remediation="Grant Tasks.Read.All in Entra ID if validating Tasks.",
+            )
+        )
+        r1 = RowResult(
+            row_number=2,
+            source="alice@contoso.com",
+            target="alice@example.com",
+            raw_row={
+                "Source Exchange Email": "alice@contoso.com",
+                "Target GUser": "alice@example.com",
+            },
+        )
+        r2 = RowResult(
+            row_number=3,
+            source="alias@contoso.com",
+            target="bob@example.com",
+            raw_row={
+                "Source Exchange Email": "alias@contoso.com",
+                "Target GUser": "bob@example.com",
+            },
+        )
+        r2.add(
+            Finding(
+                code=IssueCode.ALIAS_NOT_PRIMARY_SMTP,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="exchange",
+                message="Alias used instead of primary SMTP.",
+                remediation="Replace with bob@contoso.com.",
+            )
+        )
+        r3 = RowResult(
+            row_number=4,
+            source="disabled@contoso.com",
+            target="carol@example.com",
+            raw_row={
+                "Source Exchange Email": "disabled@contoso.com",
+                "Target GUser": "carol@example.com",
+            },
+        )
+        r3.add(
+            Finding(
+                code=IssueCode.SOURCE_USER_DISABLED,
+                severity=Severity.WARNING,
+                side=Side.SOURCE_MSFT,
+                service="directory",
+                message="Account disabled.",
+            )
+        )
+        report.rows.extend([r1, r2, r3])
+        report.finish()
+        return report
+
+    def test_json_roundtrip_and_sliced_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            report = self._sample_report()
+            _, json_path = write_reports(report, out)
+
+            reloaded = load_report_from_json(json_path)
+            self.assertEqual(reloaded.workload, Workload.MCCT)
+            self.assertEqual(len(reloaded.rows), 3)
+            self.assertEqual(len(reloaded.global_findings), 1)
+            self.assertEqual(
+                reloaded.rows[0].raw_row.get("Source Exchange Email"),
+                "alice@contoso.com",
+            )
+
+            fail_csv = out / "failures.csv"
+            fail_count = export_failures_csv(reloaded, fail_csv)
+            # 1 global warning + 1 FAIL row finding + 1 WARN row finding = 3
+            self.assertEqual(fail_count, 3)
+            with fail_csv.open(encoding="utf-8") as fh:
+                fail_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(fail_rows), 3)
+            self.assertNotIn("alice@contoso.com", {r["source"] for r in fail_rows})
+
+            pass_csv = out / "clean_pass.csv"
+            pass_count = export_clean_pass_csv(reloaded, pass_csv)
+            self.assertEqual(pass_count, 1)
+            with pass_csv.open(encoding="utf-8") as fh:
+                pass_rows = list(csv.DictReader(fh))
+            self.assertEqual(
+                pass_rows,
+                [
+                    {
+                        "Source Exchange Email": "alice@contoso.com",
+                        "Target GUser": "alice@example.com",
+                    }
+                ],
+            )
+
+    def test_filter_report_rows(self) -> None:
+        report = self._sample_report()
+        self.assertEqual(len(filter_report_rows(report, status="FAIL")), 1)
+        self.assertEqual(len(filter_report_rows(report, status="PASS")), 1)
+        self.assertEqual(len(filter_report_rows(report, side="SOURCE_MSFT")), 2)
+        self.assertEqual(
+            len(filter_report_rows(report, issue_code="ALIAS_NOT_PRIMARY_SMTP")), 1
+        )
+        self.assertEqual(len(filter_report_rows(report, query="bob@example.com")), 1)
+        self.assertEqual(len(filter_report_rows(report, service="accounts")), 2)
+
+    def test_compute_report_overview_isolates_failing_data_type(self) -> None:
+        report = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="users.csv",
+            checked_services=["mail", "calendar", "contacts", "tasks"],
+        )
+        for idx, email in enumerate(("a@contoso.com", "b@contoso.com"), start=2):
+            rr = RowResult(row_number=idx, source=email, target=f"t{idx}@example.com")
+            rr.add(
+                Finding(
+                    code=IssueCode.SOURCE_SERVICE_UNREACHABLE,
+                    severity=Severity.ERROR,
+                    side=Side.SOURCE_MSFT,
+                    service="tasks",
+                    message="Tasks probe failed",
+                )
+            )
+            report.rows.append(rr)
+        report.finish()
+
+        overview = compute_report_overview(report)
+        by_key = {c.key: c for c in overview.cards}
+        self.assertEqual(by_key["accounts"].passed, 2)
+        self.assertEqual(by_key["mail"].passed, 2)
+        self.assertEqual(by_key["calendar"].passed, 2)
+        self.assertEqual(by_key["contacts"].passed, 2)
+        self.assertEqual(by_key["tasks"].passed, 0)
+        self.assertEqual(by_key["tasks"].failed, 2)
+        joined = "\n".join(overview.takeaways)
+        self.assertIn("Ready (100% PASS): Accounts & CSV, Mail, Calendar, Contacts", joined)
+        self.assertIn("Issues isolated to: Tasks (2 failed)", joined)
+        self.assertEqual(len(filter_report_rows(report, service="tasks")), 2)
+        self.assertEqual(len(filter_report_rows(report, service="mail")), 0)
+
+    def test_compute_report_overview_marks_blocked_services_when_user_missing(self) -> None:
+        report = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="users.csv",
+            checked_services=["mail", "calendar"],
+        )
+        r1 = RowResult(row_number=2, source="ok@contoso.com", target="ok@example.com")
+        r2 = RowResult(row_number=3, source="missing@contoso.com", target="m@example.com")
+        r2.add(
+            Finding(
+                code=IssueCode.SOURCE_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="directory",
+                message="User missing",
+            )
+        )
+        report.rows.extend([r1, r2])
+        report.finish()
+
+        overview = compute_report_overview(report)
+        by_key = {c.key: c for c in overview.cards}
+        self.assertEqual(by_key["accounts"].failed, 1)
+        self.assertEqual(by_key["mail"].passed, 1)
+        self.assertEqual(by_key["mail"].blocked, 1)
+        self.assertEqual(by_key["calendar"].blocked, 1)
+
+    def test_merge_revalidation_report_preserves_pass_rows(self) -> None:
+        prev = self._sample_report()
+        rerun = ValidationReport(workload=Workload.MCCT, csv_path="wave1.csv")
+        # Row 3 (previously FAIL) now passes after fixing alias; Row 4 still warns.
+        rerun.rows.append(
+            RowResult(
+                row_number=3,
+                source="bob@contoso.com",
+                target="bob@example.com",
+                raw_row={"Source Exchange Email": "bob@contoso.com", "Target GUser": "bob@example.com"},
+            )
+        )
+        rerun.rows.append(prev.rows[2])
+        rerun.finish()
+
+        merged = merge_revalidation_report(prev, rerun)
+        self.assertEqual([r.row_number for r in merged.rows], [2, 3, 4])
+        self.assertEqual([r.status for r in merged.rows], ["PASS", "PASS", "WARN"])
+
+    def test_all_csv_templates_export_and_parse_validly(self) -> None:
+        workload_by_key = {
+            "mcct": Workload.MCCT,
+            "sp_od": Workload.SP_OD,
+        }
+        self.assertEqual(set(CSV_TEMPLATES.keys()), set(workload_by_key.keys()))
+        with tempfile.TemporaryDirectory() as tmp:
+            for key, spec in CSV_TEMPLATES.items():
+                dest = Path(tmp) / spec.default_filename
+                export_csv_template(key, dest)
+                parsed = parse_and_validate_csv(dest, workload_by_key[key])
+                self.assertFalse(parsed.has_blocking_error, f"Template {key} failed: {parsed.findings}")
+                self.assertGreaterEqual(len(parsed.rows), 1)
+
+    def test_setup_guides_include_required_scopes_and_roles(self) -> None:
+        self.assertIn("admin.directory.user.readonly", DWD_SCOPES_COMMA_SEPARATED)
+        self.assertIn("apps.licensing", DWD_SCOPES_COMMA_SEPARATED)
+        self.assertIn("drive.readonly", DWD_SCOPES_COMMA_SEPARATED)
+        self.assertIn("User.Read.All", ENTRA_PERMISSIONS_CLIPBOARD)
+        self.assertIn("Sites.Read.All", ENTRA_PERMISSIONS_CLIPBOARD)
+
+    def test_build_gcp_cloudshell_script_modes_and_sanitization(self) -> None:
+        new_proj = build_gcp_cloudshell_script("", create_project=True)
+        self.assertIn("cat <<'EOF' > setup_gws_validator.sh", new_proj)
+        self.assertIn("gcloud projects describe", new_proj)
+        self.assertIn("gcloud projects create", new_proj)
+        self.assertIn("iam.googleapis.com", new_proj)
+        self.assertIn("cloudshell download", new_proj)
+        self.assertIn(DWD_SCOPES_COMMA_SEPARATED, new_proj)
+        for api in REQUIRED_GCP_SERVICE_IDS:
+            self.assertIn(api, new_proj)
+
+        existing = build_gcp_cloudshell_script("acme-prod-01", create_project=False)
+        self.assertNotIn("gcloud projects create", existing)
+        self.assertIn('PROJECT_ID="acme-prod-01"', existing)
+
+        existing_auto = build_gcp_cloudshell_script("", create_project=False)
+        self.assertIn("DEVSHELL_PROJECT_ID", existing_auto)
+
+        # Ensure shell metacharacters are stripped from user-provided project IDs.
+        sanitized = build_gcp_cloudshell_script("bad;rm -rf /$(whoami)", create_project=False)
+        self.assertIn('PROJECT_ID="bad-rm-rf-whoami"', sanitized)
+        self.assertNotIn("$(whoami)", sanitized)
+
+        # Verify generated outer & inner bash scripts pass bash -n syntax validation cleanly.
+        for script in (new_proj, existing, existing_auto, sanitized):
+            outer = subprocess.run(
+                ["bash", "-n"],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(outer.returncode, 0, f"outer bash -n failed: {outer.stderr}")
+            inner_body = script.split("cat <<'EOF' > setup_gws_validator.sh\n", 1)[1].rsplit(
+                "\nEOF\n", 1
+            )[0]
+            inner = subprocess.run(
+                ["bash", "-n"],
+                input=inner_body,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(inner.returncode, 0, f"inner bash -n failed: {inner.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

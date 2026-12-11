@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msft-gws-validator"
+version = "0.1.0"
+description = "Pre-migration validation Desktop UI & CLI for Microsoft 365 (Exchange MCCT, SharePoint, OneDrive) to Google Workspace migrations."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp>=3.9,<4",
+    "msal>=1.28,<2",
+    "google-auth>=2.29,<3",
+    "requests>=2.31,<3",
+    "PyYAML>=6.0,<7",
+    "cryptography>=42.0",
+    "customtkinter>=5.2,<6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+msft-gws-validate = "validator.cli:main"
+msft-gws-ui = "validator_ui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]

@@ -1,0 +1,533 @@
+"""Orchestrates offline CSV/URL conflict checks + high-throughput async SP/OD validation."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from pathlib import Path
+
+from validator.auth.google_dwd import (
+    ADMIN_SCOPES,
+    GoogleTokenProvider,
+    acquire_google_token,
+)
+from validator.auth.msft_graph import MsftTokenProvider
+from validator.clients.http import HttpClient, HttpResponse
+from validator.core.config import AppConfig
+from validator.core.csv_engine import (
+    NormalizedSpUrl,
+    check_sp_url_conflicts,
+    is_valid_email,
+    is_valid_shared_drive_id,
+    normalize_sp_url,
+    parse_and_validate_csv,
+)
+from validator.core.models import (
+    Finding,
+    IssueCode,
+    RowResult,
+    Severity,
+    Side,
+    ValidationProgress,
+    ValidationReport,
+    Workload,
+)
+from validator.core.rate_limiter import run_bounded
+from validator.workloads.prefetch import (
+    GoogleUserDirectory,
+    MsftUserDirectory,
+    prefetch_google_directory,
+    prefetch_msft_users,
+)
+from validator.workloads.sharepoint_onedrive.google_drive import GoogleDriveValidator
+from validator.workloads.sharepoint_onedrive.msft_sp_od import MsftSpOdValidator
+
+BATCH_WAVE_SIZE = 200
+
+
+def _normalize_header_name(header: str) -> str:
+    """Strips trailing '(Optional)' annotations and collapses whitespace for flexible header matching."""
+    cleaned = header.strip()
+    if cleaned.lower().endswith("(optional)"):
+        cleaned = cleaned[:-10].strip()
+    return cleaned.lower()
+
+
+def _pick(row: dict[str, str], *keys: str) -> str:
+    for key in keys:
+        if row.get(key):
+            return row[key]
+    wanted = {k.lower() for k in keys}
+    for col, val in row.items():
+        if val and _normalize_header_name(col) in wanted:
+            return val
+    return ""
+
+
+def _resolve_drive_targets(row: dict[str, str]) -> tuple[str, str]:
+    """Resolves (shared_drive_id, folder_id), auto-detecting 0A... Shared Drive IDs in FolderID."""
+    shared_drive_id = _pick(row, "Target GSharedDrive")
+    folder_id = _pick(
+        row,
+        "Target Drive FolderID",
+        "Target GDrive Folder ID",
+        "Target GFolder",
+    )
+    if not shared_drive_id and folder_id and is_valid_shared_drive_id(folder_id):
+        return folder_id, ""
+    return shared_drive_id, folder_id
+
+
+def _has_path_traversal(path_text: str) -> bool:
+    segs = [s.strip() for s in path_text.replace("\\", "/").split("/") if s.strip()]
+    return any(s == ".." for s in segs)
+
+
+def validate_sp_od_csv_offline(
+    csv_path: str | Path,
+) -> tuple[ValidationReport, dict[int, NormalizedSpUrl]]:
+    """Runs offline CSV, email, Shared Drive ID, and SP/OD URL conflict checks."""
+    parsed = parse_and_validate_csv(csv_path, Workload.SP_OD)
+    report = ValidationReport(workload=Workload.SP_OD, csv_path=str(csv_path))
+    report.global_findings.extend(parsed.findings)
+
+    normalized_by_row: dict[int, NormalizedSpUrl] = {}
+    seen_onedrive_accounts: dict[str, int] = {}
+
+    for row_num, row in parsed.rows:
+        src = _pick(
+            row,
+            "Source SharePoint URL",
+            "Source OneDrive Account",
+            "Source SPSite",
+            "Source SPSubsite",
+        )
+        target_user = _pick(row, "Target GUser", "Destination Email", "Target Identity")
+        shared_drive_id, folder_id = _resolve_drive_targets(row)
+        source_folder_path = _pick(row, "Source Folder Path")
+        target_custom_path = _pick(row, "Target Custom Folder Path")
+        target_summary = shared_drive_id or folder_id or target_user
+        rr = RowResult(row_number=row_num, source=src, target=target_summary, raw_row=row)
+
+        if not src or not target_user:
+            rr.add(
+                Finding(
+                    code=IssueCode.CSV_EMPTY_REQUIRED_CELL,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message="Source SharePoint/OneDrive value and Target GUser are required.",
+                )
+            )
+            report.rows.append(rr)
+            continue
+
+        if not is_valid_email(target_user):
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_EMAIL_FORMAT,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=f"Invalid Target GUser email syntax: '{target_user}'.",
+                )
+            )
+
+        if shared_drive_id and not is_valid_shared_drive_id(shared_drive_id):
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_DESTINATION_ID,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=(
+                        f"Invalid Target GSharedDrive '{shared_drive_id}'. "
+                        "Expected a Shared Drive ID starting with '0A', not a display name."
+                    ),
+                    remediation="Use the Shared Drive ID from the Drive URL (starts with 0A).",
+                )
+            )
+        if source_folder_path and _has_path_traversal(source_folder_path):
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_URL_FORMAT,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=f"Invalid Source Folder Path '{source_folder_path}': cannot contain '..'.",
+                    remediation="Use a clean folder path relative to the source drive (e.g., Folder1/Sub).",
+                )
+            )
+        if target_custom_path and _has_path_traversal(target_custom_path):
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_URL_FORMAT,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=(
+                        f"Invalid Target Custom Folder Path '{target_custom_path}': "
+                        "cannot contain '..'."
+                    ),
+                    remediation="Use a clean destination path (e.g., Projects/2026).",
+                )
+            )
+
+        # Source may be a OneDrive email account OR a SharePoint/OneDrive URL.
+        if "://" in src:
+            norm = normalize_sp_url(src, folder_override=source_folder_path)
+            if norm is None:
+                rr.add(
+                    Finding(
+                        code=IssueCode.INVALID_URL_FORMAT,
+                        severity=Severity.ERROR,
+                        side=Side.CSV,
+                        message=f"Invalid SharePoint/OneDrive URL: '{src}'.",
+                    )
+                )
+            else:
+                normalized_by_row[row_num] = norm
+        elif is_valid_email(src):
+            key = src.lower()
+            if key in seen_onedrive_accounts:
+                rr.add(
+                    Finding(
+                        code=IssueCode.DUPLICATE_SOURCE_KEY,
+                        severity=Severity.ERROR,
+                        side=Side.CSV,
+                        message=(
+                            f"Duplicate OneDrive source account '{src}' "
+                            f"(already seen on row {seen_onedrive_accounts[key]})."
+                        ),
+                    )
+                )
+            else:
+                seen_onedrive_accounts[key] = row_num
+        else:
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_URL_FORMAT,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=f"Source '{src}' must be a valid https:// SharePoint URL or OneDrive email.",
+                )
+            )
+
+        report.rows.append(rr)
+
+    if normalized_by_row:
+        check_sp_url_conflicts(report.rows, normalized_by_row)
+
+    report.finish()
+    return report, normalized_by_row
+
+
+def _resolve_deep_mode(
+    config: AppConfig, deep_probe: bool | None, deep_probe_mode: str | None
+) -> str:
+    if deep_probe_mode in {"off", "per_ou", "per_user"}:
+        return deep_probe_mode
+    if deep_probe is not None:
+        return "per_user" if deep_probe else "off"
+    if config.google.deep_probe_mode in {"off", "per_ou", "per_user"}:
+        return config.google.deep_probe_mode
+    return "per_user" if config.google.deep_probe else "off"
+
+
+async def run_sp_od_validation(
+    csv_path: str | Path,
+    config: AppConfig,
+    http: HttpClient,
+    msft_auth: MsftTokenProvider,
+    google_auth: GoogleTokenProvider,
+    *,
+    deep_probe: bool | None = None,
+    deep_probe_mode: str | None = None,
+    on_progress: Callable[[ValidationProgress], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+    only_row_numbers: set[int] | None = None,
+) -> ValidationReport:
+    """Runs offline SP/OD checks followed by high-throughput MSFT Graph & Google Drive checks."""
+    report, normalized_by_row = validate_sp_od_csv_offline(csv_path)
+    has_sp = any(not n.is_onedrive for n in normalized_by_row.values())
+    has_od = any(n.is_onedrive for n in normalized_by_row.values()) or any(
+        r.row_number not in normalized_by_row for r in report.rows
+    )
+    checked: list[str] = []
+    if has_sp:
+        checked.append("sharepoint")
+    if has_od:
+        checked.append("onedrive")
+    checked.append("drive")
+    report.checked_services = checked
+    if any(f.severity == Severity.ERROR for f in report.global_findings):
+        report.finish()
+        return report
+
+    if only_row_numbers is not None:
+        report.rows = [r for r in report.rows if r.row_number in only_row_numbers]
+
+    async def _get_msft_headers() -> dict[str, str]:
+        tok = await asyncio.to_thread(msft_auth.get_access_token)
+        return {"Authorization": f"Bearer {tok}"}
+
+    async def _get_google_admin_headers() -> dict[str, str]:
+        tok = await acquire_google_token(
+            google_auth, config.google.super_admin_email, ADMIN_SCOPES, http=http
+        )
+        return {"Authorization": f"Bearer {tok}"}
+
+    msft_headers, admin_headers = await asyncio.gather(
+        _get_msft_headers(), _get_google_admin_headers()
+    )
+    msft_token = msft_headers["Authorization"].split(" ", 1)[1]
+    admin_token = admin_headers["Authorization"].split(" ", 1)[1]
+
+    valid_rows = [r for r in report.rows if r.status != "FAIL"]
+    offline_failed = len(report.rows) - len(valid_rows)
+    total_rows = len(report.rows)
+    completed = offline_failed
+    passed = 0
+    warned = 0
+    failed = offline_failed
+
+    if on_progress is not None:
+        on_progress(
+            ValidationProgress(
+                total=total_rows,
+                completed=completed,
+                passed=passed,
+                warned=warned,
+                failed=failed,
+            )
+        )
+
+    # Smart selective prefetch: only prefetch MSFT users if many email-based OneDrive rows exist,
+    # and only prefetch Google directory if many UNIQUE target users exist.
+    od_email_rows = [r for r in valid_rows if r.row_number not in normalized_by_row]
+    unique_google_targets = {
+        _pick(r.raw_row, "Target GUser", "Destination Email", "Target Identity").lower()
+        for r in valid_rows
+    }
+    should_prefetch_msft = (
+        config.msft.bulk_prefetch_threshold > 0
+        and len(od_email_rows) >= config.msft.bulk_prefetch_threshold
+    )
+    should_prefetch_google = (
+        config.google.bulk_prefetch_threshold > 0
+        and len(unique_google_targets) >= config.google.bulk_prefetch_threshold
+    )
+
+    msft_dir: MsftUserDirectory | None = None
+    google_dir: GoogleUserDirectory | None = None
+    if should_prefetch_msft or should_prefetch_google:
+        msft_dir, google_dir = await asyncio.gather(
+            prefetch_msft_users(http, config.msft, _get_msft_headers, cancel_event=cancel_event)
+            if should_prefetch_msft
+            else asyncio.sleep(0, result=None),
+            prefetch_google_directory(
+                http, config.google, _get_google_admin_headers, cancel_event=cancel_event
+            )
+            if should_prefetch_google
+            else asyncio.sleep(0, result=None),
+        )
+
+    resolved_deep_mode = _resolve_deep_mode(config, deep_probe, deep_probe_mode)
+    msft_validator = MsftSpOdValidator(
+        http,
+        config.msft,
+        config.sp_od,
+        msft_token,
+        directory=msft_dir,
+        get_headers=_get_msft_headers,
+    )
+    google_validator = GoogleDriveValidator(
+        http,
+        config.google,
+        config.sp_od,
+        google_auth,
+        admin_token,
+        deep_probe_mode=resolved_deep_mode,
+        directory=google_dir,
+        get_admin_headers=_get_google_admin_headers,
+    )
+
+    url_rows_count = sum(1 for r in valid_rows if r.row_number in normalized_by_row)
+    use_batch = (
+        config.msft.use_graph_batch
+        and url_rows_count >= config.msft.graph_batch_threshold
+    )
+    concurrency = min(config.msft.concurrency, config.google.concurrency)
+
+    async def _process_wave(
+        wave_rows: list[RowResult],
+        site_resps: dict[str, HttpResponse] | None,
+        drive_resps: dict[str, HttpResponse] | None,
+    ) -> None:
+        async def _check_row(rr: RowResult) -> None:
+            nonlocal completed, passed, warned, failed
+            if cancel_event is not None and cancel_event.is_set():
+                return
+
+            async def _src_task() -> list[Finding]:
+                if rr.row_number in normalized_by_row:
+                    norm = normalized_by_row[rr.row_number]
+                    expect_root = bool(_pick(rr.raw_row, "Source SPSite")) and not _pick(
+                        rr.raw_row, "Source SPSubsite"
+                    )
+                    prefetched_site = (
+                        site_resps.get(norm.normalized) if site_resps is not None else None
+                    )
+                    prefetched_drive: HttpResponse | None = None
+                    if (
+                        prefetched_site is not None
+                        and prefetched_site.ok
+                        and drive_resps is not None
+                    ):
+                        try:
+                            sid = str(prefetched_site.json().get("id", ""))
+                            prefetched_drive = drive_resps.get(sid)
+                        except ValueError:
+                            prefetched_drive = None
+                    return await msft_validator.validate_site(
+                        norm,
+                        expect_root_collection=expect_root,
+                        expected_library=_pick(rr.raw_row, "Source SPLibrary"),
+                        expected_list=_pick(rr.raw_row, "Source SPList"),
+                        source_folder_path=_pick(rr.raw_row, "Source Folder Path"),
+                        prefetched_site_resp=prefetched_site,
+                        prefetched_drive_resp=prefetched_drive,
+                    )
+                return await msft_validator.validate_onedrive_account(rr.source)
+
+            async def _dst_task() -> list[Finding]:
+                target_user = _pick(
+                    rr.raw_row, "Target GUser", "Destination Email", "Target Identity"
+                )
+                shared_drive_id, folder_id = _resolve_drive_targets(rr.raw_row)
+                return await google_validator.validate_target(
+                    target_user, shared_drive_id=shared_drive_id, folder_id=folder_id
+                )
+
+            src_findings, dst_findings = await asyncio.gather(_src_task(), _dst_task())
+            for f in src_findings:
+                rr.add(f)
+            for f in dst_findings:
+                rr.add(f)
+
+            completed += 1
+            status = rr.status
+            if status == "FAIL":
+                failed += 1
+            elif status == "WARN":
+                warned += 1
+            else:
+                passed += 1
+            if on_progress is not None:
+                on_progress(
+                    ValidationProgress(
+                        total=total_rows,
+                        completed=completed,
+                        passed=passed,
+                        warned=warned,
+                        failed=failed,
+                        current_source=rr.source,
+                        current_target=rr.target,
+                    )
+                )
+
+        await run_bounded(
+            wave_rows, _check_row, concurrency=concurrency, cancel_event=cancel_event
+        )
+
+    if use_batch:
+        for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            wave = valid_rows[start : start + BATCH_WAVE_SIZE]
+            wave_urls = [
+                normalized_by_row[rr.row_number]
+                for rr in wave
+                if rr.row_number in normalized_by_row
+            ]
+            site_resps: dict[str, HttpResponse] = {}
+            url_chunks = [wave_urls[i : i + 20] for i in range(0, len(wave_urls), 20)]
+
+            async def _resolve_chunk(
+                chunk: list[NormalizedSpUrl],
+                _target: dict[str, HttpResponse] = site_resps,
+            ) -> None:
+                res = await msft_validator.batch_resolve_sites(chunk, cancel_event=cancel_event)
+                _target.update(res)
+
+            await run_bounded(
+                url_chunks,
+                _resolve_chunk,
+                concurrency=min(concurrency, 16),
+                cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                break
+
+            # Phase 2: Batch-fetch default drives for resolved OneDrive or Source Folder Path sites.
+            drive_site_ids: list[str] = []
+            for rr in wave:
+                if rr.row_number not in normalized_by_row:
+                    continue
+                if _pick(rr.raw_row, "Source SPLibrary"):
+                    continue
+                norm = normalized_by_row[rr.row_number]
+                needs_default_drive = bool(
+                    _pick(rr.raw_row, "Source Folder Path")
+                    or norm.folder_path
+                    or (norm.is_onedrive and config.sp_od.validate_onedrive_provisioning)
+                )
+                if not needs_default_drive:
+                    continue
+                s_resp = site_resps.get(norm.normalized)
+                if s_resp is not None and s_resp.ok:
+                    try:
+                        sid = str(s_resp.json().get("id", ""))
+                        if sid:
+                            drive_site_ids.append(sid)
+                    except ValueError:
+                        pass
+
+            drive_resps: dict[str, HttpResponse] = {}
+            if drive_site_ids:
+                sid_chunks = [
+                    drive_site_ids[i : i + 20] for i in range(0, len(drive_site_ids), 20)
+                ]
+
+                async def _drive_chunk(
+                    chunk: list[str],
+                    _target: dict[str, HttpResponse] = drive_resps,
+                ) -> None:
+                    res = await msft_validator.batch_fetch_default_drives(
+                        chunk, cancel_event=cancel_event
+                    )
+                    _target.update(res)
+
+                await run_bounded(
+                    sid_chunks,
+                    _drive_chunk,
+                    concurrency=min(concurrency, 16),
+                    cancel_event=cancel_event,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+
+            await _process_wave(wave, site_resps, drive_resps)
+    else:
+        await _process_wave(valid_rows, None, None)
+
+    if cancel_event is not None and cancel_event.is_set():
+        report.cancelled = True
+        if on_progress is not None:
+            on_progress(
+                ValidationProgress(
+                    total=total_rows,
+                    completed=completed,
+                    passed=passed,
+                    warned=warned,
+                    failed=failed,
+                    cancelled=True,
+                )
+            )
+    report.finish()
+    return report

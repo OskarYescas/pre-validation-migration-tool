@@ -1,0 +1,233 @@
+"""Bulk tenant directory & license prefetchers for 10K-100K+ scale validation."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+
+from validator.clients.http import HttpClient
+from validator.core.config import GoogleConfig, MsftConfig
+from validator.workloads.google_common import ARCHIVED_USER_PRODUCT_ID
+from validator.workloads.msft_common import fetch_graph_pages
+
+BULK_USER_MAX_PAGES = 2000  # Up to ~2M users in Entra ID or ~1M users in Google Workspace.
+
+
+@dataclass(slots=True)
+class MsftUserDirectory:
+    """In-memory index of Entra ID users keyed by lowercase UPN, mail, and proxyAddresses."""
+
+    by_address: dict[str, dict[str, Any]] = field(default_factory=dict)
+    user_count: int = 0
+
+    def lookup(self, email: str) -> dict[str, Any] | None:
+        return self.by_address.get(email.strip().lower())
+
+
+@dataclass(slots=True)
+class GoogleUserDirectory:
+    """In-memory index of Google Workspace users + Archived User / required license assignments."""
+
+    by_email: dict[str, dict[str, Any]] = field(default_factory=dict)
+    au_sku_by_email: dict[str, str] = field(default_factory=dict)
+    licensed_emails_by_product: dict[str, set[str]] = field(default_factory=dict)
+    au_prefetched: bool = False
+    user_count: int = 0
+
+    def lookup_user(self, email: str) -> dict[str, Any] | None:
+        return self.by_email.get(email.strip().lower())
+
+    def lookup_au_sku(self, email: str) -> str | None:
+        return self.au_sku_by_email.get(email.strip().lower())
+
+    def has_required_product(self, product_id: str, email: str) -> bool | None:
+        bucket = self.licensed_emails_by_product.get(product_id)
+        if bucket is None:
+            return None
+        return email.strip().lower() in bucket
+
+
+async def prefetch_msft_users(
+    http: HttpClient,
+    config: MsftConfig,
+    get_headers: Callable[[], Awaitable[dict[str, str]]],
+    *,
+    cancel_event: asyncio.Event | None = None,
+) -> MsftUserDirectory | None:
+    """Bulk-fetches Entra ID users ($top=999) into an O(1) lookup table (UPN + mail + aliases)."""
+    items, resp = await fetch_graph_pages(
+        http,
+        f"{config.graph_base_url.rstrip('/')}/users",
+        headers=await get_headers(),
+        get_headers=get_headers,
+        params={
+            "$top": "999",
+            "$select": (
+                "id,mail,userPrincipalName,accountEnabled,"
+                "proxyAddresses,assignedLicenses,assignedPlans"
+            ),
+        },
+        max_pages=BULK_USER_MAX_PAGES,
+        cancel_event=cancel_event,
+    )
+    if items is None or not resp.ok:
+        return None
+
+    directory = MsftUserDirectory(user_count=len(items))
+    for user in items:
+        upn = str(user.get("userPrincipalName") or "").strip().lower()
+        mail = str(user.get("mail") or "").strip().lower()
+        if upn:
+            directory.by_address[upn] = user
+        if mail:
+            directory.by_address[mail] = user
+        for addr in user.get("proxyAddresses") or []:
+            if not isinstance(addr, str):
+                continue
+            low = addr.strip().lower()
+            if low.startswith("smtp:"):
+                clean_addr = low[5:].strip()
+                if clean_addr:
+                    directory.by_address[clean_addr] = user
+    return directory
+
+
+async def _fetch_google_license_assignments(
+    http: HttpClient,
+    get_admin_headers: Callable[[], Awaitable[dict[str, str]]],
+    product_id: str,
+    customer_id: str,
+    *,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, str] | None:
+    """Bulk-lists all license assignments for a Google productId via listForProduct."""
+    assignments: dict[str, str] = {}
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+    url = (
+        f"https://licensing.googleapis.com/apps/licensing/v1/"
+        f"product/{quote(product_id, safe='')}/users"
+    )
+
+    for _ in range(BULK_USER_MAX_PAGES):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        params = {
+            "customerId": customer_id,
+            "maxResults": "1000",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = await http.request(
+            "GET",
+            url,
+            headers=await get_admin_headers(),
+            params=params,
+        )
+        if not resp.ok:
+            return None
+        payload = resp.json()
+        for item in payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("userId", "")).strip().lower()
+            sku = str(item.get("skuId", "")).strip()
+            if uid:
+                assignments[uid] = sku
+        next_token = payload.get("nextPageToken")
+        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
+    return assignments
+
+
+async def prefetch_google_directory(
+    http: HttpClient,
+    config: GoogleConfig,
+    get_admin_headers: Callable[[], Awaitable[dict[str, str]]],
+    *,
+    cancel_event: asyncio.Event | None = None,
+) -> GoogleUserDirectory | None:
+    """Bulk-fetches Google Workspace users (maxResults=500) + AU/required license assignments."""
+    customer = config.customer_id or "my_customer"
+    users_by_email: dict[str, dict[str, Any]] = {}
+    user_count = 0
+    page_token: str | None = None
+    seen_tokens: set[str] = set()
+
+    for _ in range(BULK_USER_MAX_PAGES):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        params = {
+            "customer": customer,
+            "maxResults": "500",
+            "projection": "basic",
+            "fields": "nextPageToken,users(primaryEmail,aliases,suspended,archived,orgUnitPath)",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        resp = await http.request(
+            "GET",
+            "https://admin.googleapis.com/admin/directory/v1/users",
+            headers=await get_admin_headers(),
+            params=params,
+        )
+        if not resp.ok:
+            return None
+        payload = resp.json()
+        for user in payload.get("users") or []:
+            if not isinstance(user, dict):
+                continue
+            user_count += 1
+            primary = str(user.get("primaryEmail", "")).strip().lower()
+            if primary:
+                users_by_email[primary] = user
+            for alias in user.get("aliases") or []:
+                if isinstance(alias, str) and alias.strip():
+                    users_by_email[alias.strip().lower()] = user
+        next_token = payload.get("nextPageToken")
+        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+
+    directory = GoogleUserDirectory(by_email=users_by_email, user_count=user_count)
+
+    # Fetch Archived User (101034) and required Workspace product assignments in parallel.
+    license_tasks: list[tuple[str, Awaitable[dict[str, str] | None]]] = []
+    if config.archived_user_sku_ids:
+        license_tasks.append(
+            (
+                ARCHIVED_USER_PRODUCT_ID,
+                _fetch_google_license_assignments(
+                    http, get_admin_headers, ARCHIVED_USER_PRODUCT_ID, customer, cancel_event=cancel_event
+                ),
+            )
+        )
+    for pid in config.required_workspace_product_ids:
+        license_tasks.append(
+            (
+                pid,
+                _fetch_google_license_assignments(
+                    http, get_admin_headers, pid, customer, cancel_event=cancel_event
+                ),
+            )
+        )
+
+    if license_tasks:
+        results = await asyncio.gather(*(task for _, task in license_tasks))
+        for (pid, _), mapping in zip(license_tasks, results, strict=True):
+            if mapping is None:
+                continue
+            if pid == ARCHIVED_USER_PRODUCT_ID:
+                directory.au_sku_by_email = mapping
+                directory.au_prefetched = True
+            else:
+                directory.licensed_emails_by_product[pid] = set(mapping.keys())
+
+    return directory

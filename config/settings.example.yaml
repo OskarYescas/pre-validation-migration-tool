@@ -1,0 +1,56 @@
+# Copy to config/settings.yaml and fill in tenant credentials.
+# Never commit settings.yaml or credential files to Git.
+
+msft:
+  tenant_id: "00000000-0000-0000-0000-000000000000"
+  client_id: "00000000-0000-0000-0000-000000000000"
+  # Provide EITHER client_secret OR cert_path (+ optional cert_thumbprint / cert_password)
+  client_secret: ""
+  cert_path: ""
+  cert_thumbprint: ""
+  cert_password: ""
+  graph_base_url: "https://graph.microsoft.com/v1.0"
+  # Optional: explicit Microsoft 365 service plan IDs that grant Exchange / SharePoint+OneDrive.
+  # Leave empty to rely on live Graph endpoint probes + well-known defaults.
+  exchange_service_plan_ids: []
+  sharepoint_service_plan_ids: []
+  # Use Microsoft Graph $batch (20 probes per HTTP POST) for high-scale runs.
+  use_graph_batch: true
+  concurrency: 24
+  max_retries: 4
+
+google:
+  # Service Account JSON key file with Domain-Wide Delegation (DWD) enabled.
+  service_account_json: "/path/to/service-account.json"
+  # Super Admin email used to call Admin SDK / License Manager / Drive admin checks.
+  super_admin_email: "admin@example.com"
+  # Optional: Google Workspace customer ID (defaults to "my_customer").
+  customer_id: "my_customer"
+  # Google DWD probe mode: "off" (Admin SDK only), "per_ou" (Smart OU — 1 active user per OU), or "per_user".
+  deep_probe_mode: "per_ou"
+  deep_probe: false
+  # Optional: Enterprise License Manager product/SKU IDs.
+  # Defaults cover Google Workspace Archived User (101034) detection.
+  archived_user_sku_ids:
+    - "1010340001"
+    - "1010340002"
+  required_workspace_product_ids: []
+  concurrency: 24
+  max_retries: 4
+
+mcct:
+  # Subset of workloads to validate: mail, calendar, contacts, tasks
+  enabled_services:
+    - mail
+    - calendar
+    - contacts
+    - tasks
+  # Reject source emails that are aliases (secondary proxyAddresses) instead of primary SMTP.
+  reject_aliases: true
+  check_folder_paths: false
+
+sp_od:
+  # Check Drive folder ownership / Shared Drive Manager or Content Manager access.
+  check_target_permissions: true
+  # Treat OneDrive URLs as personal sites under *-my.sharepoint.com/personal/...
+  validate_onedrive_provisioning: true

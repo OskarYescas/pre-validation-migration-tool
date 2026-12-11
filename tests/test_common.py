@@ -1,0 +1,171 @@
+"""Unit tests for shared MSFT Graph, SharePoint path, and Google licensing helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+
+from fakes import FakeHttpClient, json_response
+from validator.core.config import GoogleConfig
+from validator.core.models import IssueCode, Severity
+from validator.workloads.google_common import check_google_user_licenses
+from validator.workloads.msft_common import escape_odata_string, fetch_graph_pages
+from validator.workloads.sharepoint_onedrive.msft_sp_od import (
+    extract_drive_relative_folder_path,
+)
+
+
+class SharedHelpersTests(unittest.TestCase):
+    def test_escape_odata_string(self) -> None:
+        self.assertEqual(escape_odata_string("o'brien@contoso.com"), "o''brien@contoso.com")
+        self.assertEqual(escape_odata_string("plain@contoso.com"), "plain@contoso.com")
+
+    def test_fetch_graph_pages_follows_next_link(self) -> None:
+        def handler(method, url, headers, params):
+            if "skiptoken=p2" in url:
+                self.assertIsNone(params)
+                return json_response(200, {"value": [{"id": "2"}, {"id": "3"}]})
+            return json_response(
+                200,
+                {
+                    "value": [{"id": "1"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/sites/s1/drives?$skiptoken=p2",
+                },
+            )
+
+        client = FakeHttpClient(handler)
+        items, resp = asyncio.run(
+            fetch_graph_pages(
+                client,
+                "https://graph.microsoft.com/v1.0/sites/s1/drives",
+                headers={"Authorization": "Bearer secret"},
+                params={"$select": "id"},
+            )
+        )
+        self.assertTrue(resp.ok)
+        assert items is not None
+        self.assertEqual([i["id"] for i in items], ["1", "2", "3"])
+        self.assertEqual(len(client.calls), 2)
+
+    def test_fetch_graph_pages_refuses_cross_origin_next_link(self) -> None:
+        def handler(method, url, headers, params):
+            if "evil.example" in url:
+                raise AssertionError("Must never follow cross-origin @odata.nextLink")
+            return json_response(
+                200,
+                {
+                    "value": [{"id": "1"}],
+                    "@odata.nextLink": "https://evil.example/steal-token",
+                },
+            )
+
+        client = FakeHttpClient(handler)
+        items, resp = asyncio.run(
+            fetch_graph_pages(
+                client,
+                "https://graph.microsoft.com/v1.0/sites/s1/drives",
+                headers={"Authorization": "Bearer secret"},
+            )
+        )
+        self.assertTrue(resp.ok)
+        assert items is not None
+        self.assertEqual([i["id"] for i in items], ["1"])
+        self.assertEqual(len(client.calls), 1)
+
+    def test_extract_drive_relative_folder_path(self) -> None:
+        # 1. Strips drive webUrl prefix (including URL-encoded spaces).
+        self.assertEqual(
+            extract_drive_relative_folder_path(
+                "/sites/Eng/Shared Documents/Sub/Leaf",
+                site_path="/sites/Eng",
+                library_name="Documents",
+                drive_web_url="https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+            ),
+            "Sub/Leaf",
+        )
+        # 2. Returns empty string when RootFolder points to the library root itself.
+        self.assertEqual(
+            extract_drive_relative_folder_path(
+                "/sites/Eng/Shared Documents",
+                site_path="/sites/Eng",
+                library_name="Documents",
+                drive_web_url="https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+            ),
+            "",
+        )
+        # 3. Falls back to site_path + Shared Documents alias when drive_web_url is absent.
+        self.assertEqual(
+            extract_drive_relative_folder_path(
+                "/sites/Eng/Shared Documents/Quarter1/Reports",
+                site_path="/sites/Eng",
+                library_name="Documents",
+            ),
+            "Quarter1/Reports",
+        )
+        # 4. Handles OneDrive personal paths.
+        self.assertEqual(
+            extract_drive_relative_folder_path(
+                "/personal/alice_contoso_com/Documents/Folder A",
+                site_path="/personal/alice_contoso_com",
+                library_name="Documents",
+            ),
+            "Folder A",
+        )
+        # 5. Leaves already-relative paths intact.
+        self.assertEqual(
+            extract_drive_relative_folder_path(
+                "Sub/Leaf",
+                site_path="/sites/Eng",
+                library_name="Documents",
+            ),
+            "Sub/Leaf",
+        )
+
+    def test_check_google_user_licenses_au_and_required_product(self) -> None:
+        def handler(method, url, headers, params):
+            if "/product/101034/users/" in url:
+                return json_response(200, {"skuId": "1010340002"})
+            if "/product/Google-Apps/users/" in url:
+                return json_response(404, {})
+            return json_response(200, {})
+
+        cfg = GoogleConfig(
+            service_account_json="sa.json",
+            super_admin_email="admin@example.com",
+            required_workspace_product_ids=("Google-Apps",),
+        )
+        findings = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(handler),
+                cfg,
+                {"Authorization": "Bearer admin-token"},
+                "user@example.com",
+            )
+        )
+        codes = {f.code for f in findings}
+        self.assertIn(IssueCode.TARGET_USER_ARCHIVED, codes)
+        self.assertIn(IssueCode.UNLICENSED_TARGET, codes)
+
+    def test_check_google_user_licenses_warns_on_api_error(self) -> None:
+        def handler(method, url, headers, params):
+            return json_response(403, {"error": {"message": "API disabled"}})
+
+        cfg = GoogleConfig(
+            service_account_json="sa.json",
+            super_admin_email="admin@example.com",
+        )
+        findings = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(handler),
+                cfg,
+                {"Authorization": "Bearer admin-token"},
+                "user@example.com",
+            )
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, IssueCode.TARGET_API_ERROR)
+        self.assertEqual(findings[0].severity, Severity.WARNING)
+
+
+if __name__ == "__main__":
+    unittest.main()
