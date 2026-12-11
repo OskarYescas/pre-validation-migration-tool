@@ -119,6 +119,16 @@ def _classify_google_probe_error(service: str, target_email: str, resp: HttpResp
     )
 
 
+# Only structural OU/DWD findings are eligible for OU-wide caching; transient errors (429/5xx) never poison an OU.
+OU_CACHEABLE_CODES = frozenset(
+    {
+        IssueCode.SERVICE_DISABLED_IN_OU,
+        IssueCode.API_NOT_ENABLED,
+        IssueCode.DWD_NOT_PROPAGATED,
+    }
+)
+
+
 class GoogleMcctValidator:
     """Validates target Google Workspace users, status, licenses, and MCCT service readiness."""
 
@@ -147,8 +157,11 @@ class GoogleMcctValidator:
         else:
             self._deep_mode = "per_user" if deep_probe else "off"
 
-        # OU-level probe cache for Smart OU ("per_ou") mode: orgUnitPath -> (sampled_email, findings)
+        # OU-level probe cache for Smart OU ("per_ou") mode:
+        # - _ou_cache: confirmed OU result (passes on 1st user, or failures confirmed by 2 distinct users).
+        # - _ou_pending: 1st user's structural failure awaiting 2nd-user confirmation (prevents 1 unlicensed user poisoning an OU).
         self._ou_cache: dict[str, tuple[str, list[Finding]]] = {}
+        self._ou_pending: dict[str, tuple[str, list[Finding]]] = {}
         self._ou_locks: dict[str, asyncio.Lock] = {}
 
     async def _admin_headers(self) -> dict[str, str]:
@@ -254,7 +267,14 @@ class GoogleMcctValidator:
         return findings
 
     async def _probe_ou_once(self, ou_path: str, representative_email: str) -> list[Finding]:
-        """Probes one active user per OU and reuses OU-level service status for all peers in that OU."""
+        """Probes active users per OU with transient-error protection and 2-user failure confirmation.
+
+        - Healthy OU: 1st user passes -> immediately cached as healthy (1 probe for the whole OU).
+        - Transient errors (429 / 5xx): returned for this user only; never cached into the OU.
+        - Structural failures (SERVICE_DISABLED_IN_OU / API_NOT_ENABLED / DWD_NOT_PROPAGATED):
+          recorded as pending on user #1 and confirmed against user #2 before applying OU-wide,
+          preventing a single individually unlicensed user from flagging the entire OU.
+        """
         if ou_path not in self._ou_cache:
             lock = self._ou_locks.get(ou_path)
             if lock is None:
@@ -262,10 +282,43 @@ class GoogleMcctValidator:
                 self._ou_locks[ou_path] = lock
             async with lock:
                 if ou_path not in self._ou_cache:
-                    ou_findings = await self._run_dwd_probes(representative_email)
-                    self._ou_cache[ou_path] = (representative_email, ou_findings)
+                    raw = await self._run_dwd_probes(representative_email)
+                    transient = [f for f in raw if f.code not in OU_CACHEABLE_CODES]
+                    structural = [f for f in raw if f.code in OU_CACHEABLE_CODES]
 
-        sampled_email, template_findings = self._ou_cache[ou_path]
+                    pending = self._ou_pending.get(ou_path)
+                    if not raw:
+                        # Clean pass proves OU services are enabled (clears any 1st-user individual quirk).
+                        self._ou_pending.pop(ou_path, None)
+                        self._ou_cache[ou_path] = (representative_email, [])
+                        return []
+
+                    if transient and not structural:
+                        # Purely transient error (e.g. 429 throttle): report only for this user.
+                        return raw
+
+                    if pending is None:
+                        self._ou_pending[ou_path] = (representative_email, structural)
+                        return raw
+
+                    first_email, first_structural = pending
+                    if first_email.lower() == representative_email.lower():
+                        return raw
+
+                    # 2nd distinct user probed: cache only structural failures reproduced by BOTH users.
+                    self._ou_pending.pop(ou_path, None)
+                    first_keys = {(f.code, f.service) for f in first_structural}
+                    confirmed = [f for f in structural if (f.code, f.service) in first_keys]
+                    if not transient or confirmed:
+                        label = (
+                            f"{first_email}, {representative_email}"
+                            if confirmed
+                            else representative_email
+                        )
+                        self._ou_cache[ou_path] = (label, confirmed)
+                    return raw
+
+        sampled_label, template_findings = self._ou_cache[ou_path]
         cloned: list[Finding] = []
         for f in template_findings:
             cloned.append(
@@ -276,7 +329,7 @@ class GoogleMcctValidator:
                     service=f.service,
                     message=(
                         f"[OU {ou_path}] Google {f.service} service check failed "
-                        f"(sampled via {sampled_email}): {f.message}"
+                        f"(confirmed via {sampled_label}): {f.message}"
                     ),
                     remediation=f.remediation,
                 )

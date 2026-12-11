@@ -122,9 +122,11 @@ You can choose the right speed vs. depth trade-off per run (in the UI segmented 
 
 | Mode | CLI Flag | What Google Checks Run | Best For |
 | :--- | :--- | :--- | :--- |
-| **Smart OU** *(Default)* | `--deep-mode per_ou` | Admin SDK directory + Archived User / license check + **1 active licensed DWD probe per Google OU** | **20K–100K+ users & 5K–50K+ sites** — catches OU-disabled services in minutes |
+| **Smart OU** *(Default)* | `--deep-mode per_ou` | Admin SDK directory + Archived User / license check + **active DWD probe per Google OU** (2-user confirmation on failures; transient errors never cached) | **20K–100K+ users & 5K–50K+ sites** — catches OU-disabled services in minutes |
 | **Full Per-User** | `--deep-mode per_user` *(or `--deep`)* | Admin SDK + Licensing + **1 combined multi-scope DWD probe for every user** | Smaller batches or strict per-user app license audits |
 | **Fast (Admin)** | `--deep-mode off` | Admin SDK user status (exists, suspended, archived) + Licensing API only *(Shared Drive / folder checks still run via DWD cache)* | Fastest directory & license sweep |
+
+> **Note on individually unlicensed users (e.g., Cloud Identity Free):** Because `google.required_workspace_product_ids` defaults to empty, **`Smart OU`** and **`Fast (Admin)`** catch OU-disabled services and Archived User (AU) SKUs, but won't flag an individual non-archived user who has no Workspace license at all. To catch individually unlicensed users, either use **`Full Per-User`** mode or configure `google.required_workspace_product_ids` (e.g., `["101002"]`) in `config/settings.yaml`.
 
 ### Under-the-Hood Optimizations
 
@@ -238,7 +240,7 @@ Each row receives a status:
 | `ALIAS_NOT_PRIMARY_SMTP` | Source | Source email is a secondary alias | Replace with the Primary SMTP address shown in the finding. |
 | `UNLICENSED_SOURCE` / `MAILBOX_NOT_ENABLED` | Source | Missing M365 license or inactive Exchange mailbox | Assign an Exchange Online license and verify mailbox provisioning. |
 | `ONEDRIVE_NOT_PROVISIONED` | Source | User's OneDrive site has not been provisioned | Assign a SharePoint/OneDrive license and provision OneDrive. |
-| `SP_SITE_NOT_FOUND` / `SP_FOLDER_NOT_FOUND` | Source | SharePoint site, library, or folder path not reachable | Check URL spelling/path and verify `Sites.Read.All` under Microsoft Graph. |
+| `SITE_NOT_FOUND` / `SOURCE_FOLDER_NOT_FOUND` | Source | SharePoint site, library, or folder path not reachable | Check URL spelling/path and verify `Sites.Read.All` under Microsoft Graph. |
 | `SP_SITE_SUBSITE_CONFLICT` / `SP_NESTED_FOLDER_CONFLICT` | CSV | CSV maps both a parent site/folder and a nested child | Remove the overlap or split into separate runs. |
 | `INVALID_DESTINATION_ID` | CSV | `Target GSharedDrive` is not a valid `0A...` ID | Paste the Shared Drive ID from the Drive URL (starts with `0A`). |
 | `TARGET_USER_NOT_FOUND` | Target | Target Google Workspace user does not exist | Provision the account in Google Admin Console. |

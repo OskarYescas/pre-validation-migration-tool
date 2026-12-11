@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -19,9 +20,14 @@ from validator.clients.http import HttpResponse
 from validator.core.config import AppConfig, GoogleConfig, McctConfig, MsftConfig, SpOdConfig
 from validator.core.models import IssueCode
 from validator.core.rate_limiter import run_bounded
+from validator.workloads.mcct.google_mcct import GoogleMcctValidator
 from validator.workloads.mcct.runner import run_mcct_validation
 from validator.workloads.msft_common import BatchSubrequest, execute_graph_batch
-from validator.workloads.prefetch import prefetch_google_directory, prefetch_msft_users
+from validator.workloads.prefetch import (
+    GoogleUserDirectory,
+    prefetch_google_directory,
+    prefetch_msft_users,
+)
 from validator.workloads.sharepoint_onedrive.runner import run_sp_od_validation
 
 
@@ -400,8 +406,8 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(direct_user_gets, 0)
         # 60 users * 4 services = 240 probes packed 20 per POST -> 12 $batch calls!
         self.assertEqual(batch_post_count, 12)
-        # Smart OU mode probed ONLY 2 active users total (1 in /Sales, 1 in /Contractors)!
-        self.assertEqual(len(dwd_probe_subjects), 2)
+        # Smart OU mode probed 1 user in healthy /Sales + 2 users in failing /Contractors (2-user confirm) = 3 total!
+        self.assertEqual(len(dwd_probe_subjects), 3)
         # User 0 (Archived User in /Sales) must NOT have been picked to sample /Sales.
         self.assertNotIn("user0@g.com", dwd_probe_subjects)
 
@@ -526,6 +532,185 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         # 2 admins × 2 Shared Drives = 4 unique (admin, drive) pairs -> at most 4 Drive checks instead of 50!
         self.assertEqual(sd_gets, 4)
         self.assertEqual(sd_perm_gets, 4)
+
+    async def test_prefetch_returns_none_on_truncation_or_cancel_and_preserves_primary_over_alias(
+        self,
+    ) -> None:
+        async def _hdr() -> dict[str, str]:
+            return {"Authorization": "Bearer tok"}
+
+        # 1) Truncation at max_pages=1 while nextLink / nextPageToken remains -> MUST return None.
+        def truncated_handler(method, url, headers, params):
+            if url.startswith("https://graph.microsoft.com/v1.0/users"):
+                return json_response(
+                    200,
+                    {
+                        "value": [{"id": "m1", "userPrincipalName": "a@contoso.com"}],
+                        "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?$skiptoken=p2",
+                    },
+                )
+            if url == "https://admin.googleapis.com/admin/directory/v1/users":
+                return json_response(
+                    200,
+                    {
+                        "users": [{"primaryEmail": "a@g.com"}],
+                        "nextPageToken": "tok2",
+                    },
+                )
+            return json_response(404, {})
+
+        http_trunc = FakeHttpClient(truncated_handler)
+        self.assertIsNone(await prefetch_msft_users(http_trunc, MsftConfig(), _hdr, max_pages=1))
+        self.assertIsNone(
+            await prefetch_google_directory(http_trunc, GoogleConfig(), _hdr, max_pages=1)
+        )
+
+        # 2) Cancelled mid-prefetch -> MUST return None.
+        cancelled = asyncio.Event()
+        cancelled.set()
+        self.assertIsNone(
+            await prefetch_msft_users(http_trunc, MsftConfig(), _hdr, cancel_event=cancelled)
+        )
+        self.assertIsNone(
+            await prefetch_google_directory(
+                http_trunc, GoogleConfig(), _hdr, cancel_event=cancelled
+            )
+        )
+
+        # 3) Secondary smtp: alias on User B must NEVER overwrite User A's primary UPN/mail.
+        def alias_collision_handler(method, url, headers, params):
+            return json_response(
+                200,
+                {
+                    "value": [
+                        {
+                            "id": "primary-owner",
+                            "userPrincipalName": "shared@contoso.com",
+                            "mail": "shared@contoso.com",
+                            "proxyAddresses": ["SMTP:shared@contoso.com"],
+                        },
+                        {
+                            "id": "alias-holder",
+                            "userPrincipalName": "other@contoso.com",
+                            "mail": "other@contoso.com",
+                            "proxyAddresses": [
+                                "SMTP:other@contoso.com",
+                                "smtp:shared@contoso.com",
+                                "smtp:alias-only@contoso.com",
+                            ],
+                        },
+                    ]
+                },
+            )
+
+        msft_dir = await prefetch_msft_users(
+            FakeHttpClient(alias_collision_handler), MsftConfig(), _hdr
+        )
+        assert msft_dir is not None
+        self.assertEqual(msft_dir.lookup("shared@contoso.com")["id"], "primary-owner")  # type: ignore[index]
+        self.assertEqual(msft_dir.lookup("alias-only@contoso.com")["id"], "alias-holder")  # type: ignore[index]
+
+    async def test_smart_ou_does_not_cache_transient_429_or_single_user_unlicensed_quirk(
+        self,
+    ) -> None:
+        probed_subjects: list[str] = []
+
+        def handler(method, url, headers, params):
+            subject = (headers or {}).get("Authorization", "").split("fake-google-token:")[-1]
+            probed_subjects.append(subject)
+            if subject == "u1@g.com":
+                # Transient 429 throttle: must NOT be cached into /Sales OU.
+                return json_response(429, {"error": {"message": "Rate limit exceeded"}})
+            if subject == "u2@g.com":
+                # Individually unlicensed user (e.g. Cloud Identity Free): must await 2nd user before OU lock.
+                return json_response(
+                    403, {"error": {"message": "Mail service not enabled for user"}}
+                )
+            # u3@g.com passes cleanly -> proves /Sales OU is healthy; u4@g.com hits cache!
+            return json_response(200, {"messages": []})
+
+        users = {
+            f"u{i}@g.com": {
+                "primaryEmail": f"u{i}@g.com",
+                "suspended": False,
+                "archived": False,
+                "orgUnitPath": "/Sales",
+            }
+            for i in range(1, 5)
+        }
+        directory = GoogleUserDirectory(by_email=users, au_prefetched=True, user_count=4)
+        validator = GoogleMcctValidator(
+            FakeHttpClient(handler),
+            GoogleConfig(),
+            McctConfig(enabled_services=("mail",)),
+            FakeGoogleAuth(),
+            admin_token="adm",
+            deep_probe_mode="per_ou",
+            directory=directory,
+        )
+
+        f1 = await validator.validate_user("u1@g.com")
+        f2 = await validator.validate_user("u2@g.com")
+        f3 = await validator.validate_user("u3@g.com")
+        f4 = await validator.validate_user("u4@g.com")
+
+        self.assertEqual([f.code for f in f1], [IssueCode.TARGET_THROTTLED])
+        self.assertEqual([f.code for f in f2], [IssueCode.SERVICE_DISABLED_IN_OU])
+        self.assertEqual(f3, [])
+        self.assertEqual(f4, [])
+        # u1, u2, u3 probed; u4 served from healthy OU cache without another HTTP probe!
+        self.assertEqual(probed_subjects, ["u1@g.com", "u2@g.com", "u3@g.com"])
+
+    async def test_google_dwd_async_cache_true_lru_keeps_hot_keys(self) -> None:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sa_path = Path(tmp) / "sa.json"
+            sa_path.write_text(
+                json.dumps(
+                    {
+                        "type": "service_account",
+                        "client_email": "validator@demo-proj.iam.gserviceaccount.com",
+                        "private_key": pem,
+                        "token_uri": "https://oauth2.googleapis.com/token",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            call_count = 0
+
+            def handler(method, url, headers, params):
+                nonlocal call_count
+                call_count += 1
+                return json_response(200, {"access_token": f"tok-{call_count}", "expires_in": 3600})
+
+            http = FakeHttpClient(handler)
+            provider = GoogleDwdTokenProvider(
+                GoogleConfig(service_account_json=str(sa_path), super_admin_email="admin@g.com")
+            )
+            scopes = ("https://www.googleapis.com/auth/drive.readonly",)
+
+            with mock.patch("validator.auth.google_dwd.MAX_TOKEN_CACHE_ENTRIES", 2):
+                t_admin = await provider.get_access_token_async("admin@g.com", scopes, http=http)
+                await provider.get_access_token_async("u1@g.com", scopes, http=http)
+                # Hit admin@g.com -> moves admin@g.com to MRU; u1@g.com becomes LRU.
+                self.assertEqual(
+                    await provider.get_access_token_async("admin@g.com", scopes, http=http),
+                    t_admin,
+                )
+                # Insert u2@g.com -> should evict u1@g.com, NOT hot admin@g.com!
+                await provider.get_access_token_async("u2@g.com", scopes, http=http)
+                calls_before = call_count
+                self.assertEqual(
+                    await provider.get_access_token_async("admin@g.com", scopes, http=http),
+                    t_admin,
+                )
+                self.assertEqual(call_count, calls_before)
 
 
 if __name__ == "__main__":

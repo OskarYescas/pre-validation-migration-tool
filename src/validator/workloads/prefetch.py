@@ -56,8 +56,14 @@ async def prefetch_msft_users(
     get_headers: Callable[[], Awaitable[dict[str, str]]],
     *,
     cancel_event: asyncio.Event | None = None,
+    max_pages: int = BULK_USER_MAX_PAGES,
 ) -> MsftUserDirectory | None:
-    """Bulk-fetches Entra ID users ($top=999) into an O(1) lookup table (UPN + mail + aliases)."""
+    """Bulk-fetches Entra ID users ($top=999) into an O(1) lookup table (UPN + mail + aliases).
+
+    Returns None if interrupted or truncated at `max_pages` so partial indexes never cause
+    false SOURCE_USER_NOT_FOUND errors. Primary UPN/mail/SMTP addresses always take precedence
+    over secondary `smtp:` aliases.
+    """
     items, resp = await fetch_graph_pages(
         http,
         f"{config.graph_base_url.rstrip('/')}/users",
@@ -70,13 +76,15 @@ async def prefetch_msft_users(
                 "proxyAddresses,assignedLicenses,assignedPlans"
             ),
         },
-        max_pages=BULK_USER_MAX_PAGES,
+        max_pages=max_pages,
         cancel_event=cancel_event,
+        require_complete=True,
     )
     if items is None or not resp.ok:
         return None
 
     directory = MsftUserDirectory(user_count=len(items))
+    # Pass 1: Index primary addresses (UPN, mail, and primary uppercase SMTP: proxy).
     for user in items:
         upn = str(user.get("userPrincipalName") or "").strip().lower()
         mail = str(user.get("mail") or "").strip().lower()
@@ -85,13 +93,21 @@ async def prefetch_msft_users(
         if mail:
             directory.by_address[mail] = user
         for addr in user.get("proxyAddresses") or []:
+            if isinstance(addr, str) and addr.strip().startswith("SMTP:"):
+                clean_primary = addr.strip()[5:].strip().lower()
+                if clean_primary:
+                    directory.by_address[clean_primary] = user
+
+    # Pass 2: Index secondary smtp: aliases with setdefault so aliases never overwrite primary keys.
+    for user in items:
+        for addr in user.get("proxyAddresses") or []:
             if not isinstance(addr, str):
                 continue
-            low = addr.strip().lower()
-            if low.startswith("smtp:"):
-                clean_addr = low[5:].strip()
-                if clean_addr:
-                    directory.by_address[clean_addr] = user
+            stripped = addr.strip()
+            if stripped.lower().startswith("smtp:") and not stripped.startswith("SMTP:"):
+                clean_alias = stripped[5:].strip().lower()
+                if clean_alias:
+                    directory.by_address.setdefault(clean_alias, user)
     return directory
 
 
@@ -102,19 +118,24 @@ async def _fetch_google_license_assignments(
     customer_id: str,
     *,
     cancel_event: asyncio.Event | None = None,
+    max_pages: int = BULK_USER_MAX_PAGES,
 ) -> dict[str, str] | None:
-    """Bulk-lists all license assignments for a Google productId via listForProduct."""
+    """Bulk-lists all license assignments for a Google productId via listForProduct.
+
+    Returns None if interrupted or truncated at `max_pages` (never returns partial assignments).
+    """
     assignments: dict[str, str] = {}
     page_token: str | None = None
     seen_tokens: set[str] = set()
+    completed_cleanly = False
     url = (
         f"https://licensing.googleapis.com/apps/licensing/v1/"
         f"product/{quote(product_id, safe='')}/users"
     )
 
-    for _ in range(BULK_USER_MAX_PAGES):
+    for _ in range(max(1, max_pages)):
         if cancel_event is not None and cancel_event.is_set():
-            break
+            return None
         params = {
             "customerId": customer_id,
             "maxResults": "1000",
@@ -138,11 +159,16 @@ async def _fetch_google_license_assignments(
             if uid:
                 assignments[uid] = sku
         next_token = payload.get("nextPageToken")
-        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+        if not isinstance(next_token, str) or not next_token:
+            completed_cleanly = True
             break
+        if next_token in seen_tokens:
+            return None
         seen_tokens.add(next_token)
         page_token = next_token
 
+    if not completed_cleanly:
+        return None
     return assignments
 
 
@@ -152,17 +178,22 @@ async def prefetch_google_directory(
     get_admin_headers: Callable[[], Awaitable[dict[str, str]]],
     *,
     cancel_event: asyncio.Event | None = None,
+    max_pages: int = BULK_USER_MAX_PAGES,
 ) -> GoogleUserDirectory | None:
-    """Bulk-fetches Google Workspace users (maxResults=500) + AU/required license assignments."""
+    """Bulk-fetches Google Workspace users (maxResults=500) + AU/required license assignments.
+
+    Returns None if interrupted or truncated at `max_pages` so partial directories never cause
+    false TARGET_USER_NOT_FOUND errors.
+    """
     customer = config.customer_id or "my_customer"
-    users_by_email: dict[str, dict[str, Any]] = {}
-    user_count = 0
+    fetched_users: list[dict[str, Any]] = []
     page_token: str | None = None
     seen_tokens: set[str] = set()
+    completed_cleanly = False
 
-    for _ in range(BULK_USER_MAX_PAGES):
+    for _ in range(max(1, max_pages)):
         if cancel_event is not None and cancel_event.is_set():
-            break
+            return None
         params = {
             "customer": customer,
             "maxResults": "500",
@@ -181,22 +212,32 @@ async def prefetch_google_directory(
             return None
         payload = resp.json()
         for user in payload.get("users") or []:
-            if not isinstance(user, dict):
-                continue
-            user_count += 1
-            primary = str(user.get("primaryEmail", "")).strip().lower()
-            if primary:
-                users_by_email[primary] = user
-            for alias in user.get("aliases") or []:
-                if isinstance(alias, str) and alias.strip():
-                    users_by_email[alias.strip().lower()] = user
+            if isinstance(user, dict):
+                fetched_users.append(user)
         next_token = payload.get("nextPageToken")
-        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+        if not isinstance(next_token, str) or not next_token:
+            completed_cleanly = True
             break
+        if next_token in seen_tokens:
+            return None
         seen_tokens.add(next_token)
         page_token = next_token
 
-    directory = GoogleUserDirectory(by_email=users_by_email, user_count=user_count)
+    if not completed_cleanly:
+        return None
+
+    # Pass 1: primary emails; Pass 2: aliases via setdefault so aliases never clobber primaries.
+    users_by_email: dict[str, dict[str, Any]] = {}
+    for user in fetched_users:
+        primary = str(user.get("primaryEmail", "")).strip().lower()
+        if primary:
+            users_by_email[primary] = user
+    for user in fetched_users:
+        for alias in user.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                users_by_email.setdefault(alias.strip().lower(), user)
+
+    directory = GoogleUserDirectory(by_email=users_by_email, user_count=len(fetched_users))
 
     # Fetch Archived User (101034) and required Workspace product assignments in parallel.
     license_tasks: list[tuple[str, Awaitable[dict[str, str] | None]]] = []
@@ -205,7 +246,12 @@ async def prefetch_google_directory(
             (
                 ARCHIVED_USER_PRODUCT_ID,
                 _fetch_google_license_assignments(
-                    http, get_admin_headers, ARCHIVED_USER_PRODUCT_ID, customer, cancel_event=cancel_event
+                    http,
+                    get_admin_headers,
+                    ARCHIVED_USER_PRODUCT_ID,
+                    customer,
+                    cancel_event=cancel_event,
+                    max_pages=max_pages,
                 ),
             )
         )
@@ -214,7 +260,12 @@ async def prefetch_google_directory(
             (
                 pid,
                 _fetch_google_license_assignments(
-                    http, get_admin_headers, pid, customer, cancel_event=cancel_event
+                    http,
+                    get_admin_headers,
+                    pid,
+                    customer,
+                    cancel_event=cancel_event,
+                    max_pages=max_pages,
                 ),
             )
         )

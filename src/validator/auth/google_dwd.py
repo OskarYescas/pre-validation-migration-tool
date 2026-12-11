@@ -145,6 +145,7 @@ class GoogleDwdTokenProvider:
         now_mono = time.monotonic()
         cached = self._async_tokens.get(key)
         if cached is not None and cached[1] > now_mono + 60.0:
+            self._async_tokens.move_to_end(key)
             return cached[0]
 
         lock = self._async_locks.get(key)
@@ -156,6 +157,7 @@ class GoogleDwdTokenProvider:
             now_mono = time.monotonic()
             cached = self._async_tokens.get(key)
             if cached is not None and cached[1] > now_mono + 60.0:
+                self._async_tokens.move_to_end(key)
                 return cached[0]
 
             token_uri, assertion = self._build_signed_jwt(normalized_subject, sorted_scopes)

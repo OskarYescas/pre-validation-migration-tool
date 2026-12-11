@@ -21,6 +21,13 @@ from validator.workloads.prefetch import GoogleUserDirectory
 # Drive API roles that allow migration writes into a Shared Drive.
 WRITABLE_SHARED_DRIVE_ROLES = {"organizer", "fileorganizer"}
 MAX_PERMISSION_PAGES = 50
+OU_CACHEABLE_CODES = frozenset(
+    {
+        IssueCode.SERVICE_DISABLED_IN_OU,
+        IssueCode.API_NOT_ENABLED,
+        IssueCode.DWD_NOT_PROPAGATED,
+    }
+)
 
 
 def _clone_findings(items: list[Finding]) -> list[Finding]:
@@ -76,6 +83,7 @@ class GoogleDriveValidator:
         self._user_locks: dict[str, asyncio.Lock] = {}
 
         self._ou_drive_cache: dict[str, tuple[str, list[Finding]]] = {}
+        self._ou_drive_pending: dict[str, tuple[str, list[Finding]]] = {}
         self._ou_locks: dict[str, asyncio.Lock] = {}
 
         self._sd_cache: dict[tuple[str, str], list[Finding]] = {}
@@ -233,19 +241,49 @@ class GoogleDriveValidator:
             async with lock:
                 if ou_path not in self._ou_drive_cache:
                     tok = await self._mint_drive_token(representative_email)
-                    if isinstance(tok, Finding):
-                        self._ou_drive_cache[ou_path] = (representative_email, [tok])
-                    else:
-                        res = await self._probe_drive_service(representative_email, tok)
-                        self._ou_drive_cache[ou_path] = (representative_email, res)
-        sampled_email, cached_findings = self._ou_drive_cache[ou_path]
+                    raw = (
+                        [tok]
+                        if isinstance(tok, Finding)
+                        else await self._probe_drive_service(representative_email, tok)
+                    )
+                    transient = [f for f in raw if f.code not in OU_CACHEABLE_CODES]
+                    structural = [f for f in raw if f.code in OU_CACHEABLE_CODES]
+
+                    pending = self._ou_drive_pending.get(ou_path)
+                    if not raw:
+                        self._ou_drive_pending.pop(ou_path, None)
+                        self._ou_drive_cache[ou_path] = (representative_email, [])
+                        return []
+                    if transient and not structural:
+                        return raw
+                    if pending is None:
+                        self._ou_drive_pending[ou_path] = (representative_email, structural)
+                        return raw
+
+                    first_email, first_structural = pending
+                    if first_email.lower() == representative_email.lower():
+                        return raw
+
+                    self._ou_drive_pending.pop(ou_path, None)
+                    first_keys = {(f.code, f.service) for f in first_structural}
+                    confirmed = [f for f in structural if (f.code, f.service) in first_keys]
+                    if not transient or confirmed:
+                        label = (
+                            f"{first_email}, {representative_email}"
+                            if confirmed
+                            else representative_email
+                        )
+                        self._ou_drive_cache[ou_path] = (label, confirmed)
+                    return raw
+
+        sampled_label, cached_findings = self._ou_drive_cache[ou_path]
         return [
             Finding(
                 code=f.code,
                 severity=f.severity,
                 side=f.side,
                 service=f.service,
-                message=f"[OU {ou_path}] (sampled via {sampled_email}) {f.message}",
+                message=f"[OU {ou_path}] (confirmed via {sampled_label}) {f.message}",
                 remediation=f.remediation,
             )
             for f in cached_findings

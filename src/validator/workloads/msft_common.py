@@ -64,21 +64,29 @@ async def fetch_graph_pages(
     max_pages: int = DEFAULT_MAX_PAGES,
     get_headers: Callable[[], Awaitable[dict[str, str]]] | None = None,
     cancel_event: asyncio.Event | None = None,
+    require_complete: bool = False,
 ) -> tuple[list[dict[str, Any]] | None, HttpResponse]:
     """Fetches a Microsoft Graph collection following `@odata.nextLink` pagination.
 
-    Returns `(items, last_response)`. If any page fails, returns `(None, failed_response)`.
+    Returns `(items, last_response)`. If any page fails — or when `require_complete=True`
+    and pagination is cancelled, truncated at `max_pages`, or rejected — returns `(None, last_response)`.
     """
     items: list[dict[str, Any]] = []
     next_url: str | None = url
     next_params = params
     seen_urls: set[str] = set()
     last_resp = HttpResponse(status=200, body="{}")
+    completed_cleanly = False
 
     for _ in range(max(1, max_pages)):
         if cancel_event is not None and cancel_event.is_set():
+            if require_complete:
+                return None, last_resp
             break
         if not next_url or next_url in seen_urls:
+            if require_complete and next_url in seen_urls:
+                return None, last_resp
+            completed_cleanly = not next_url
             break
         seen_urls.add(next_url)
 
@@ -96,7 +104,7 @@ async def fetch_graph_pages(
         try:
             payload = resp.json()
         except ValueError:
-            return items, resp
+            return (None if require_complete else items), resp
 
         page_items = payload.get("value") or []
         if isinstance(page_items, list):
@@ -106,11 +114,17 @@ async def fetch_graph_pages(
         if isinstance(raw_next, str) and raw_next.strip():
             candidate = raw_next.strip()
             if not _is_same_origin(url, candidate):
+                if require_complete:
+                    return None, last_resp
                 break
             next_url = candidate
             next_params = None
         else:
+            completed_cleanly = True
             break
+
+    if require_complete and not completed_cleanly:
+        return None, last_resp
 
     return items, last_resp
 

@@ -116,10 +116,10 @@ class McctView(BaseWorkloadView):
         self._deep_mode_seg.pack(side="left", padx=(0, 4))
         HelpBadge(
             toggles,
-            "Fast (Admin): Directory + AU license checks only (no per-app DWD probes).\n"
-            "Smart OU (Recommended): Probes 1 active licensed user per Google OU — catches\n"
-            "  OU-disabled services in seconds even across 20K–100K+ users.\n"
-            "Full Per-User: Probes every user individually (1 combined multi-scope DWD token).",
+            "Fast (Admin): Directory + Archived User (AU) checks only (no per-app DWD probes).\n"
+            "Smart OU (Recommended): Probes active users per OU (2-user confirm on errors) — fast for\n"
+            "  20K–100K+ users, but won't catch individual non-archived unlicensed users (e.g. Cloud Identity Free).\n"
+            "Full Per-User: Probes every user individually (catches per-user missing licenses & OU issues).",
         ).pack(side="left")
 
     def run_offline_check(self, csv_path: Path) -> ValidationReport:

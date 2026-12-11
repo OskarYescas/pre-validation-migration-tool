@@ -112,9 +112,10 @@ class SpOdView(BaseWorkloadView):
         self._deep_mode_seg.pack(side="left", padx=(0, 4))
         HelpBadge(
             row2,
-            "Fast (Admin): Admin SDK user/AU check only (Shared Drive & folder checks still run via DWD cache).\n"
-            "Smart OU (Recommended): Probes Google Drive once per OU — catches Drive disabled in OU at 5K–100K+ scale.\n"
-            "Full Per-User: Runs a Drive probe for every unique target Google user individually.",
+            "Fast (Admin): Directory + AU checks only (Shared Drive/folder checks still run via DWD cache).\n"
+            "Smart OU (Recommended): Probes Drive per OU (2-user confirm on errors) — fast for 5K–50K+ sites,\n"
+            "  but won't catch individual non-archived unlicensed users (e.g. Cloud Identity Free).\n"
+            "Full Per-User: Probes Drive for every unique target user individually.",
         ).pack(side="left")
 
     def run_offline_check(self, csv_path: Path) -> ValidationReport:
