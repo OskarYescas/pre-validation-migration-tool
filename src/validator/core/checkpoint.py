@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import suppress
@@ -9,6 +10,15 @@ from pathlib import Path
 from typing import IO, Any
 
 from validator.core.models import Finding, IssueCode, RowResult, Severity, Side
+
+
+def compute_file_sha256(path: str | Path) -> str:
+    """Computes a streaming SHA-256 hex digest for a CSV file."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _finding_from_dict(item: dict[str, Any]) -> Finding:
@@ -30,11 +40,12 @@ def load_checkpoint(
     path: str | Path,
     *,
     expected_workload: str,
+    expected_csv_sha256: str = "",
 ) -> dict[int, RowResult]:
     """Loads previously completed rows from a JSONL checkpoint file.
 
     Gracefully tolerates a missing file or a truncated trailing line from an abrupt crash.
-    Raises ValueError if the checkpoint header belongs to a different workload.
+    Raises ValueError if the checkpoint header belongs to a different workload or CSV file.
     """
     ckpt_path = Path(path)
     if not ckpt_path.exists():
@@ -61,6 +72,12 @@ def load_checkpoint(
                     raise ValueError(
                         f"Checkpoint '{ckpt_path}' is for workload '{wk}', "
                         f"cannot resume into '{expected_workload}'."
+                    )
+                saved_hash = str(record.get("csv_sha256", ""))
+                if expected_csv_sha256 and saved_hash and saved_hash != expected_csv_sha256:
+                    raise ValueError(
+                        f"Checkpoint '{ckpt_path}' belongs to a different or modified CSV file. "
+                        "Use a fresh --checkpoint filename for a new CSV."
                     )
                 continue
 
@@ -89,10 +106,13 @@ def load_checkpoint(
 class CheckpointWriter:
     """Append-only JSONL checkpoint writer flushed after each completed row."""
 
-    def __init__(self, path: str | Path, *, workload: str, csv_path: str) -> None:
+    def __init__(
+        self, path: str | Path, *, workload: str, csv_path: str, csv_sha256: str = ""
+    ) -> None:
         self._path = Path(path)
         self._workload = workload
         self._csv_path = csv_path
+        self._csv_sha256 = csv_sha256
         self._fh: IO[str] | None = None
 
     def __enter__(self) -> CheckpointWriter:  # noqa: PYI034
@@ -108,6 +128,7 @@ class CheckpointWriter:
                 "version": 1,
                 "workload": self._workload,
                 "csv_path": self._csv_path,
+                "csv_sha256": self._csv_sha256,
             }
             self._fh.write(json.dumps(meta, separators=(",", ":")) + "\n")
             self._fh.flush()

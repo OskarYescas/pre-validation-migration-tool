@@ -1108,6 +1108,22 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 load_checkpoint(ckpt, expected_workload="sp-od")
 
+            # Different CSV guard raises ValueError cleanly so a checkpoint cannot mix row numbers.
+            other_csv = Path(tmp) / "other.csv"
+            other_csv.write_text(
+                "Source Exchange Email,Target GUser\nx1@contoso.com,x1@g.com\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                await run_mcct_validation(
+                    other_csv,
+                    cfg,
+                    FakeHttpClient(make_handler()),
+                    FakeMsftAuth(),
+                    FakeGoogleAuth(),
+                    checkpoint_path=ckpt,
+                )
+
             # Run 2 (Resume): skips rows 2 & 3 completely and ONLY queries u3 & u4!
             http2 = FakeHttpClient(make_handler())
             rep2 = await run_mcct_validation(

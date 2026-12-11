@@ -15,7 +15,7 @@ from validator.auth.google_dwd import (
 )
 from validator.auth.msft_graph import MsftTokenProvider
 from validator.clients.http import HttpClient, HttpResponse
-from validator.core.checkpoint import CheckpointWriter, load_checkpoint
+from validator.core.checkpoint import CheckpointWriter, compute_file_sha256, load_checkpoint
 from validator.core.config import AppConfig
 from validator.core.csv_engine import is_valid_email, parse_and_validate_csv
 from validator.core.models import (
@@ -146,9 +146,15 @@ async def run_mcct_validation(
     if only_row_numbers is not None:
         report.rows = [r for r in report.rows if r.row_number in only_row_numbers]
 
+    csv_sha256 = ""
     resumed_rows: dict[int, RowResult] = {}
     if checkpoint_path is not None:
-        resumed_rows = load_checkpoint(checkpoint_path, expected_workload=Workload.MCCT.value)
+        csv_sha256 = compute_file_sha256(csv_path)
+        resumed_rows = load_checkpoint(
+            checkpoint_path,
+            expected_workload=Workload.MCCT.value,
+            expected_csv_sha256=csv_sha256,
+        )
 
     valid_rows: list[RowResult] = []
     offline_failed = 0
@@ -165,7 +171,11 @@ async def run_mcct_validation(
             failed += 1
             continue
         saved = resumed_rows.get(rr.row_number)
-        if saved is not None:
+        if (
+            saved is not None
+            and saved.source.lower() == rr.source.lower()
+            and saved.target.lower() == rr.target.lower()
+        ):
             for f in saved.findings:
                 rr.add(f)
             completed += 1
@@ -265,7 +275,10 @@ async def run_mcct_validation(
         ckpt_writer: CheckpointWriter | None = (
             stack.enter_context(
                 CheckpointWriter(
-                    checkpoint_path, workload=Workload.MCCT.value, csv_path=str(csv_path)
+                    checkpoint_path,
+                    workload=Workload.MCCT.value,
+                    csv_path=str(csv_path),
+                    csv_sha256=csv_sha256,
                 )
             )
             if checkpoint_path is not None
