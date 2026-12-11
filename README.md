@@ -219,11 +219,11 @@ msft-gws-validate csv --workload sp-od --csv examples/sp_od_sample.csv
 # Live connection & permission preflight
 msft-gws-validate preflight --config config/settings.yaml
 
-# Live Exchange / MCCT validation (Smart OU recommended for large tenants)
-msft-gws-validate mcct --config config/settings.yaml --csv my_users.csv --deep-mode per_ou --out reports/
+# Live Exchange / MCCT validation (Smart OU recommended for large tenants; optional --checkpoint for resume)
+msft-gws-validate mcct --config config/settings.yaml --csv my_users.csv --deep-mode per_ou --checkpoint reports/mcct.ckpt.jsonl --out reports/
 
 # Live SharePoint / OneDrive validation
-msft-gws-validate sp-od --config config/settings.yaml --csv my_sites.csv --deep-mode per_ou --out reports/
+msft-gws-validate sp-od --config config/settings.yaml --csv my_sites.csv --deep-mode per_ou --checkpoint reports/sp_od.ckpt.jsonl --out reports/
 ```
 
 ---

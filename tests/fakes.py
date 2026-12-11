@@ -20,6 +20,7 @@ class FakeHttpClient:
         self._handler = handler
         self.calls: list[tuple[str, str, dict[str, str] | None]] = []
         self.payloads: list[Any] = []
+        self.max_retries_args: list[int | None] = []
 
     async def request(
         self,
@@ -31,9 +32,11 @@ class FakeHttpClient:
         json_body: Any | None = None,
         data: dict[str, str] | str | None = None,
         timeout: float = 30.0,
+        max_retries: int | None = None,
     ) -> HttpResponse:
         self.calls.append((method, url, params))
         self.payloads.append(json_body if json_body is not None else data)
+        self.max_retries_args.append(max_retries)
         if json_body is not None:
             # Allow handlers that inspect json_body via optional 5th arg, or standard 4-arg handlers.
             try:

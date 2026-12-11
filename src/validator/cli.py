@@ -59,6 +59,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Google DWD probe mode: off (Admin SDK only), per_ou (1 active user per OU — fastest at 10K+ scale), or per_user.",
     )
+    mcct_cmd.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Optional JSONL checkpoint file for incremental save & resume on large runs.",
+    )
     mcct_cmd.add_argument("--out", default="reports", help="Output directory for CSV/JSON reports.")
 
     sp_cmd = sub.add_parser(
@@ -76,6 +81,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("off", "per_ou", "per_user"),
         default=None,
         help="Google Drive DWD probe mode: off, per_ou (1 active user per OU), or per_user.",
+    )
+    sp_cmd.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Optional JSONL checkpoint file for incremental save & resume on large runs.",
     )
     sp_cmd.add_argument("--out", default="reports", help="Output directory for CSV/JSON reports.")
 
@@ -111,6 +121,7 @@ async def _run_live(args: argparse.Namespace) -> ValidationReport:
                 google_auth,
                 deep_probe=True if args.deep else None,
                 deep_probe_mode=args.deep_mode,
+                checkpoint_path=args.checkpoint,
             )
         if args.command == "sp-od":
             return await run_sp_od_validation(
@@ -121,6 +132,7 @@ async def _run_live(args: argparse.Namespace) -> ValidationReport:
                 google_auth,
                 deep_probe=True if args.deep else None,
                 deep_probe_mode=args.deep_mode,
+                checkpoint_path=args.checkpoint,
             )
         raise ValueError(f"Unsupported live command: {args.command}")
 

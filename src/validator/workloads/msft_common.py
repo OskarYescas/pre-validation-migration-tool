@@ -165,14 +165,40 @@ async def execute_graph_batch(
                     for sub in pending
                 ]
             }
-            resp = await http.request(
-                "POST",
-                batch_url,
-                headers=req_headers,
-                json_body=body,
-            )
+            # Pass max_retries=0 to the outer HTTP client so execute_graph_batch owns ONE unified
+            # retry budget (eliminating outer * inner retry multiplication under 429 bursts).
+            try:
+                resp = await http.request(
+                    "POST",
+                    batch_url,
+                    headers=req_headers,
+                    json_body=body,
+                    max_retries=0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if attempt < max_retries:
+                    await asyncio.sleep(compute_backoff_seconds(attempt))
+                    continue
+                err_resp = HttpResponse(
+                    status=503, body=json.dumps({"error": {"code": "TransportError", "message": str(exc)}})
+                )
+                for sub in pending:
+                    results[sub.id] = err_resp
+                break
             if not resp.ok:
-                # Batch call itself failed after outer retries; return error for remaining items.
+                if resp.status in RETRYABLE_STATUS_CODES and attempt < max_retries:
+                    delay = compute_backoff_seconds(
+                        attempt, resp.headers.get("retry-after")
+                    )
+                    if resp.status == 429:
+                        rec = getattr(http, "record_throttle", None)
+                        if callable(rec):
+                            rec(batch_url, delay)
+                    await asyncio.sleep(delay)
+                    continue
+                # Batch call failed permanently or exhausted retries; return error for remaining items.
                 for sub in pending:
                     results[sub.id] = resp
                 break
@@ -214,6 +240,10 @@ async def execute_graph_batch(
                 if status in RETRYABLE_STATUS_CODES and attempt < max_retries:
                     retry_next.append(sub)
                     delay = compute_backoff_seconds(attempt, raw_headers.get("retry-after"))
+                    if status == 429:
+                        rec = getattr(http, "record_throttle", None)
+                        if callable(rec):
+                            rec(batch_url, delay)
                     max_retry_after = max(max_retry_after, delay)
                 else:
                     results[sub.id] = HttpResponse(

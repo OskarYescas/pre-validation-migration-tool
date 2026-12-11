@@ -1,4 +1,4 @@
-"""Async HTTP client protocol and pooled aiohttp implementation with JSON/form support."""
+"""Async HTTP client protocol and pooled aiohttp implementation with adaptive throttling."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
-from validator.core.rate_limiter import compute_backoff_seconds
+from validator.core.rate_limiter import AdaptiveThrottle, compute_backoff_seconds
 
 RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
 
@@ -39,11 +40,12 @@ class HttpClient(Protocol):
         json_body: Any | None = None,
         data: dict[str, str] | str | None = None,
         timeout: float = 30.0,
+        max_retries: int | None = None,
     ) -> HttpResponse: ...
 
 
 class AiohttpClient:
-    """Async HTTP client backed by pooled aiohttp with Retry-After and exponential backoff."""
+    """Async HTTP client backed by pooled aiohttp with Retry-After and adaptive 429 throttling."""
 
     def __init__(
         self,
@@ -56,6 +58,7 @@ class AiohttpClient:
         self._pool_limit = pool_limit
         self._limit_per_host = limit_per_host
         self._session: Any = None
+        self._throttle = AdaptiveThrottle()
 
     async def __aenter__(self) -> AiohttpClient:  # noqa: PYI034
         try:
@@ -78,6 +81,10 @@ class AiohttpClient:
             await self._session.close()
             self._session = None
 
+    def record_throttle(self, url: str, retry_after_s: float = 0.0) -> None:
+        """Records an external throttle signal (e.g. from Graph $batch inner 429) for adaptive pacing."""
+        self._throttle.record_429(urlparse(url).netloc.lower(), retry_after_s)
+
     async def request(
         self,
         method: str,
@@ -88,13 +95,17 @@ class AiohttpClient:
         json_body: Any | None = None,
         data: dict[str, str] | str | None = None,
         timeout: float = 30.0,
+        max_retries: int | None = None,
     ) -> HttpResponse:
         if self._session is None:
             raise RuntimeError("AiohttpClient must be used inside 'async with'.")
         import aiohttp  # type: ignore[import-not-found]
 
+        retries = self._max_retries if max_retries is None else max(0, max_retries)
+        host = urlparse(url).netloc.lower()
         last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(retries + 1):
+            await self._throttle.wait_if_needed(host)
             try:
                 async with self._session.request(
                     method,
@@ -107,21 +118,28 @@ class AiohttpClient:
                 ) as resp:
                     text = await resp.text()
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    if (
-                        resp.status in RETRYABLE_STATUS_CODES
-                        and attempt < self._max_retries
-                    ):
+                    if resp.status == 429:
+                        delay = compute_backoff_seconds(
+                            attempt, resp_headers.get("retry-after")
+                        )
+                        self._throttle.record_429(host, delay)
+                        if attempt < retries:
+                            await asyncio.sleep(delay)
+                            continue
+                    elif resp.status in RETRYABLE_STATUS_CODES and attempt < retries:
                         delay = compute_backoff_seconds(
                             attempt, resp_headers.get("retry-after")
                         )
                         await asyncio.sleep(delay)
                         continue
+                    elif 200 <= resp.status < 300:
+                        self._throttle.record_success(host)
                     return HttpResponse(
                         status=resp.status, body=text, headers=resp_headers
                     )
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 last_exc = exc
-                if attempt < self._max_retries:
+                if attempt < retries:
                     await asyncio.sleep(compute_backoff_seconds(attempt))
                     continue
                 raise

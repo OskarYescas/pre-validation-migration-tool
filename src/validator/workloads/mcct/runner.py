@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from validator.auth.google_dwd import (
@@ -13,6 +15,7 @@ from validator.auth.google_dwd import (
 )
 from validator.auth.msft_graph import MsftTokenProvider
 from validator.clients.http import HttpClient, HttpResponse
+from validator.core.checkpoint import CheckpointWriter, load_checkpoint
 from validator.core.config import AppConfig
 from validator.core.csv_engine import is_valid_email, parse_and_validate_csv
 from validator.core.models import (
@@ -27,7 +30,8 @@ from validator.core.models import (
 )
 from validator.core.rate_limiter import run_bounded
 from validator.workloads.mcct.google_mcct import GoogleMcctValidator
-from validator.workloads.mcct.msft_exchange import MsftExchangeValidator
+from validator.workloads.mcct.msft_exchange import SERVICE_PROBES, MsftExchangeValidator
+from validator.workloads.msft_common import GRAPH_BATCH_LIMIT
 from validator.workloads.prefetch import (
     GoogleUserDirectory,
     MsftUserDirectory,
@@ -36,6 +40,7 @@ from validator.workloads.prefetch import (
 )
 
 BATCH_WAVE_SIZE = 200
+_LOG = logging.getLogger(__name__)
 
 
 def _pick(row: dict[str, str], *keys: str) -> str:
@@ -129,6 +134,7 @@ async def run_mcct_validation(
     on_progress: Callable[[ValidationProgress], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     only_row_numbers: set[int] | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> ValidationReport:
     """Runs offline CSV validation followed by high-throughput MSFT Exchange & Google MCCT probes."""
     report = validate_mcct_csv_offline(csv_path)
@@ -139,6 +145,53 @@ async def run_mcct_validation(
 
     if only_row_numbers is not None:
         report.rows = [r for r in report.rows if r.row_number in only_row_numbers]
+
+    resumed_rows: dict[int, RowResult] = {}
+    if checkpoint_path is not None:
+        resumed_rows = load_checkpoint(checkpoint_path, expected_workload=Workload.MCCT.value)
+
+    valid_rows: list[RowResult] = []
+    offline_failed = 0
+    total_rows = len(report.rows)
+    completed = 0
+    passed = 0
+    warned = 0
+    failed = 0
+
+    for rr in report.rows:
+        if rr.status == "FAIL":
+            offline_failed += 1
+            completed += 1
+            failed += 1
+            continue
+        saved = resumed_rows.get(rr.row_number)
+        if saved is not None:
+            for f in saved.findings:
+                rr.add(f)
+            completed += 1
+            if rr.status == "FAIL":
+                failed += 1
+            elif rr.status == "WARN":
+                warned += 1
+            else:
+                passed += 1
+            continue
+        valid_rows.append(rr)
+
+    if on_progress is not None:
+        on_progress(
+            ValidationProgress(
+                total=total_rows,
+                completed=completed,
+                passed=passed,
+                warned=warned,
+                failed=failed,
+            )
+        )
+
+    if not valid_rows:
+        report.finish()
+        return report
 
     # Dynamic auto-refreshing header getters so long 50K-100K+ runs never expire mid-flight.
     async def _get_msft_headers() -> dict[str, str]:
@@ -156,25 +209,6 @@ async def run_mcct_validation(
     )
     msft_token = msft_headers["Authorization"].split(" ", 1)[1]
     admin_token = admin_headers["Authorization"].split(" ", 1)[1]
-
-    valid_rows = [r for r in report.rows if r.status != "FAIL"]
-    offline_failed = len(report.rows) - len(valid_rows)
-    total_rows = len(report.rows)
-    completed = offline_failed
-    passed = 0
-    warned = 0
-    failed = offline_failed
-
-    if on_progress is not None:
-        on_progress(
-            ValidationProgress(
-                total=total_rows,
-                completed=completed,
-                passed=passed,
-                warned=warned,
-                failed=failed,
-            )
-        )
 
     # Bulk directory + license prefetch for large runs (replaces tens of thousands of user GETs).
     msft_dir: MsftUserDirectory | None = None
@@ -227,84 +261,132 @@ async def run_mcct_validation(
     )
     concurrency = min(config.msft.concurrency, config.google.concurrency)
 
-    async def _process_wave(
-        wave_rows: list[RowResult],
-        prefetched_probes: dict[tuple[str, str], HttpResponse] | None,
-    ) -> None:
-        async def _check_row(rr: RowResult) -> None:
-            nonlocal completed, passed, warned, failed
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            folder_path = _pick(rr.raw_row, "Source MailFolder")
-            src_findings, dst_findings = await asyncio.gather(
-                msft_validator.validate_user(
-                    rr.source, folder_path=folder_path, prefetched_probes=prefetched_probes
-                ),
-                google_validator.validate_user(rr.target),
-            )
-            for f in src_findings:
-                rr.add(f)
-            for f in dst_findings:
-                rr.add(f)
-
-            completed += 1
-            status = rr.status
-            if status == "FAIL":
-                failed += 1
-            elif status == "WARN":
-                warned += 1
-            else:
-                passed += 1
-            if on_progress is not None:
-                on_progress(
-                    ValidationProgress(
-                        total=total_rows,
-                        completed=completed,
-                        passed=passed,
-                        warned=warned,
-                        failed=failed,
-                        current_source=rr.source,
-                        current_target=rr.target,
-                    )
+    with ExitStack() as stack:
+        ckpt_writer: CheckpointWriter | None = (
+            stack.enter_context(
+                CheckpointWriter(
+                    checkpoint_path, workload=Workload.MCCT.value, csv_path=str(csv_path)
                 )
-
-        await run_bounded(
-            wave_rows, _check_row, concurrency=concurrency, cancel_event=cancel_event
+            )
+            if checkpoint_path is not None
+            else None
         )
 
-    if use_batch and msft_dir is not None:
-        # Process in waves: batch up to 20 Graph probes per HTTP POST, then evaluate + run Google probes.
-        for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            wave = valid_rows[start : start + BATCH_WAVE_SIZE]
-            wave_user_ids: list[str] = []
-            for rr in wave:
-                u = msft_dir.lookup(rr.source)
-                if u is not None:
-                    wave_user_ids.append(str(u.get("id") or rr.source.strip()))
-            # Chunk wave_user_ids across concurrent $batch workers (5 users × 4 services = 20 per POST).
-            sub_chunks = [wave_user_ids[i : i + 5] for i in range(0, len(wave_user_ids), 5)]
-            wave_probes: dict[tuple[str, str], HttpResponse] = {}
+        async def _process_wave(
+            wave_rows: list[RowResult],
+            prefetched_probes: dict[tuple[str, str], HttpResponse] | None,
+        ) -> None:
+            async def _check_row(rr: RowResult) -> None:
+                nonlocal completed, passed, warned, failed
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                folder_path = _pick(rr.raw_row, "Source MailFolder")
+                try:
+                    src_findings, dst_findings = await asyncio.gather(
+                        msft_validator.validate_user(
+                            rr.source,
+                            folder_path=folder_path,
+                            prefetched_probes=prefetched_probes,
+                        ),
+                        google_validator.validate_user(rr.target),
+                    )
+                    for f in src_findings:
+                        rr.add(f)
+                    for f in dst_findings:
+                        rr.add(f)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    rr.add(
+                        Finding(
+                            code=IssueCode.CONNECTION_ERROR,
+                            severity=Severity.ERROR,
+                            side=Side.CONNECTION,
+                            message=(
+                                f"Unexpected error validating row {rr.row_number}: "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                            remediation="Retry this row or inspect network/API responses.",
+                        )
+                    )
 
-            async def _run_batch_chunk(
-                uids: list[str],
-                _target: dict[tuple[str, str], HttpResponse] = wave_probes,
-            ) -> None:
-                res = await msft_validator.batch_probe_services(uids, cancel_event=cancel_event)
-                _target.update(res)
+                if ckpt_writer is not None:
+                    ckpt_writer.record_row(rr)
+
+                completed += 1
+                status = rr.status
+                if status == "FAIL":
+                    failed += 1
+                elif status == "WARN":
+                    warned += 1
+                else:
+                    passed += 1
+                if on_progress is not None:
+                    on_progress(
+                        ValidationProgress(
+                            total=total_rows,
+                            completed=completed,
+                            passed=passed,
+                            warned=warned,
+                            failed=failed,
+                            current_source=rr.source,
+                            current_target=rr.target,
+                        )
+                    )
 
             await run_bounded(
-                sub_chunks,
-                _run_batch_chunk,
-                concurrency=min(concurrency, 16),
-                cancel_event=cancel_event,
+                wave_rows, _check_row, concurrency=concurrency, cancel_event=cancel_event
             )
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            await _process_wave(wave, wave_probes)
-    else:
-        await _process_wave(valid_rows, None)
+
+        if use_batch and msft_dir is not None:
+            # Dynamically pack users per $batch POST to fill Graph's 20-request limit
+            # (e.g., 1 enabled service -> 20 users/POST; 2 -> 10; 3 -> 6; 4 -> 5).
+            probes_per_user = max(
+                1, sum(1 for s in config.mcct.enabled_services if s in SERVICE_PROBES)
+            )
+            users_per_batch = max(1, GRAPH_BATCH_LIMIT // probes_per_user)
+
+            for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                wave = valid_rows[start : start + BATCH_WAVE_SIZE]
+                wave_user_ids_raw: list[str] = []
+                for rr in wave:
+                    u = msft_dir.lookup(rr.source)
+                    if u is not None:
+                        wave_user_ids_raw.append(str(u.get("id") or rr.source.strip()))
+                wave_user_ids = list(dict.fromkeys(wave_user_ids_raw))
+                sub_chunks = [
+                    wave_user_ids[i : i + users_per_batch]
+                    for i in range(0, len(wave_user_ids), users_per_batch)
+                ]
+                wave_probes: dict[tuple[str, str], HttpResponse] = {}
+
+                async def _run_batch_chunk(
+                    uids: list[str],
+                    _target: dict[tuple[str, str], HttpResponse] = wave_probes,
+                ) -> None:
+                    try:
+                        res = await msft_validator.batch_probe_services(
+                            uids, cancel_event=cancel_event
+                        )
+                        _target.update(res)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        _LOG.debug("MCCT $batch chunk failed; rows will fall back directly: %s", exc)
+
+                await run_bounded(
+                    sub_chunks,
+                    _run_batch_chunk,
+                    concurrency=min(concurrency, 16),
+                    cancel_event=cancel_event,
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                await _process_wave(wave, wave_probes)
+        else:
+            await _process_wave(valid_rows, None)
 
     if cancel_event is not None and cancel_event.is_set():
         report.cancelled = True

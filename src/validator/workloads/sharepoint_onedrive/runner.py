@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from validator.auth.google_dwd import (
@@ -13,6 +15,7 @@ from validator.auth.google_dwd import (
 )
 from validator.auth.msft_graph import MsftTokenProvider
 from validator.clients.http import HttpClient, HttpResponse
+from validator.core.checkpoint import CheckpointWriter, load_checkpoint
 from validator.core.config import AppConfig
 from validator.core.csv_engine import (
     NormalizedSpUrl,
@@ -43,6 +46,7 @@ from validator.workloads.sharepoint_onedrive.google_drive import GoogleDriveVali
 from validator.workloads.sharepoint_onedrive.msft_sp_od import MsftSpOdValidator
 
 BATCH_WAVE_SIZE = 200
+_LOG = logging.getLogger(__name__)
 
 
 def _normalize_header_name(header: str) -> str:
@@ -241,6 +245,7 @@ async def run_sp_od_validation(
     on_progress: Callable[[ValidationProgress], None] | None = None,
     cancel_event: asyncio.Event | None = None,
     only_row_numbers: set[int] | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> ValidationReport:
     """Runs offline SP/OD checks followed by high-throughput MSFT Graph & Google Drive checks."""
     report, normalized_by_row = validate_sp_od_csv_offline(csv_path)
@@ -262,6 +267,51 @@ async def run_sp_od_validation(
     if only_row_numbers is not None:
         report.rows = [r for r in report.rows if r.row_number in only_row_numbers]
 
+    resumed_rows: dict[int, RowResult] = {}
+    if checkpoint_path is not None:
+        resumed_rows = load_checkpoint(checkpoint_path, expected_workload=Workload.SP_OD.value)
+
+    valid_rows: list[RowResult] = []
+    total_rows = len(report.rows)
+    completed = 0
+    passed = 0
+    warned = 0
+    failed = 0
+
+    for rr in report.rows:
+        if rr.status == "FAIL":
+            completed += 1
+            failed += 1
+            continue
+        saved = resumed_rows.get(rr.row_number)
+        if saved is not None:
+            for f in saved.findings:
+                rr.add(f)
+            completed += 1
+            if rr.status == "FAIL":
+                failed += 1
+            elif rr.status == "WARN":
+                warned += 1
+            else:
+                passed += 1
+            continue
+        valid_rows.append(rr)
+
+    if on_progress is not None:
+        on_progress(
+            ValidationProgress(
+                total=total_rows,
+                completed=completed,
+                passed=passed,
+                warned=warned,
+                failed=failed,
+            )
+        )
+
+    if not valid_rows:
+        report.finish()
+        return report
+
     async def _get_msft_headers() -> dict[str, str]:
         tok = await asyncio.to_thread(msft_auth.get_access_token)
         return {"Authorization": f"Bearer {tok}"}
@@ -277,25 +327,6 @@ async def run_sp_od_validation(
     )
     msft_token = msft_headers["Authorization"].split(" ", 1)[1]
     admin_token = admin_headers["Authorization"].split(" ", 1)[1]
-
-    valid_rows = [r for r in report.rows if r.status != "FAIL"]
-    offline_failed = len(report.rows) - len(valid_rows)
-    total_rows = len(report.rows)
-    completed = offline_failed
-    passed = 0
-    warned = 0
-    failed = offline_failed
-
-    if on_progress is not None:
-        on_progress(
-            ValidationProgress(
-                total=total_rows,
-                completed=completed,
-                passed=passed,
-                warned=warned,
-                failed=failed,
-            )
-        )
 
     # Smart selective prefetch: only prefetch MSFT users if many email-based OneDrive rows exist,
     # and only prefetch Google directory if many UNIQUE target users exist.
@@ -354,167 +385,212 @@ async def run_sp_od_validation(
     )
     concurrency = min(config.msft.concurrency, config.google.concurrency)
 
-    async def _process_wave(
-        wave_rows: list[RowResult],
-        site_resps: dict[str, HttpResponse] | None,
-        drive_resps: dict[str, HttpResponse] | None,
-    ) -> None:
-        async def _check_row(rr: RowResult) -> None:
-            nonlocal completed, passed, warned, failed
-            if cancel_event is not None and cancel_event.is_set():
-                return
-
-            async def _src_task() -> list[Finding]:
-                if rr.row_number in normalized_by_row:
-                    norm = normalized_by_row[rr.row_number]
-                    expect_root = bool(_pick(rr.raw_row, "Source SPSite")) and not _pick(
-                        rr.raw_row, "Source SPSubsite"
-                    )
-                    prefetched_site = (
-                        site_resps.get(norm.normalized) if site_resps is not None else None
-                    )
-                    prefetched_drive: HttpResponse | None = None
-                    if (
-                        prefetched_site is not None
-                        and prefetched_site.ok
-                        and drive_resps is not None
-                    ):
-                        try:
-                            sid = str(prefetched_site.json().get("id", ""))
-                            prefetched_drive = drive_resps.get(sid)
-                        except ValueError:
-                            prefetched_drive = None
-                    return await msft_validator.validate_site(
-                        norm,
-                        expect_root_collection=expect_root,
-                        expected_library=_pick(rr.raw_row, "Source SPLibrary"),
-                        expected_list=_pick(rr.raw_row, "Source SPList"),
-                        source_folder_path=_pick(rr.raw_row, "Source Folder Path"),
-                        prefetched_site_resp=prefetched_site,
-                        prefetched_drive_resp=prefetched_drive,
-                    )
-                return await msft_validator.validate_onedrive_account(rr.source)
-
-            async def _dst_task() -> list[Finding]:
-                target_user = _pick(
-                    rr.raw_row, "Target GUser", "Destination Email", "Target Identity"
+    with ExitStack() as stack:
+        ckpt_writer: CheckpointWriter | None = (
+            stack.enter_context(
+                CheckpointWriter(
+                    checkpoint_path, workload=Workload.SP_OD.value, csv_path=str(csv_path)
                 )
-                shared_drive_id, folder_id = _resolve_drive_targets(rr.raw_row)
-                return await google_validator.validate_target(
-                    target_user, shared_drive_id=shared_drive_id, folder_id=folder_id
-                )
-
-            src_findings, dst_findings = await asyncio.gather(_src_task(), _dst_task())
-            for f in src_findings:
-                rr.add(f)
-            for f in dst_findings:
-                rr.add(f)
-
-            completed += 1
-            status = rr.status
-            if status == "FAIL":
-                failed += 1
-            elif status == "WARN":
-                warned += 1
-            else:
-                passed += 1
-            if on_progress is not None:
-                on_progress(
-                    ValidationProgress(
-                        total=total_rows,
-                        completed=completed,
-                        passed=passed,
-                        warned=warned,
-                        failed=failed,
-                        current_source=rr.source,
-                        current_target=rr.target,
-                    )
-                )
-
-        await run_bounded(
-            wave_rows, _check_row, concurrency=concurrency, cancel_event=cancel_event
+            )
+            if checkpoint_path is not None
+            else None
         )
 
-    if use_batch:
-        for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            wave = valid_rows[start : start + BATCH_WAVE_SIZE]
-            wave_urls = [
-                normalized_by_row[rr.row_number]
-                for rr in wave
-                if rr.row_number in normalized_by_row
-            ]
-            site_resps: dict[str, HttpResponse] = {}
-            url_chunks = [wave_urls[i : i + 20] for i in range(0, len(wave_urls), 20)]
+        async def _process_wave(
+            wave_rows: list[RowResult],
+            site_resps: dict[str, HttpResponse] | None,
+            drive_resps: dict[str, HttpResponse] | None,
+        ) -> None:
+            async def _check_row(rr: RowResult) -> None:
+                nonlocal completed, passed, warned, failed
+                if cancel_event is not None and cancel_event.is_set():
+                    return
 
-            async def _resolve_chunk(
-                chunk: list[NormalizedSpUrl],
-                _target: dict[str, HttpResponse] = site_resps,
-            ) -> None:
-                res = await msft_validator.batch_resolve_sites(chunk, cancel_event=cancel_event)
-                _target.update(res)
+                async def _src_task() -> list[Finding]:
+                    if rr.row_number in normalized_by_row:
+                        norm = normalized_by_row[rr.row_number]
+                        expect_root = bool(_pick(rr.raw_row, "Source SPSite")) and not _pick(
+                            rr.raw_row, "Source SPSubsite"
+                        )
+                        prefetched_site = (
+                            site_resps.get(norm.normalized) if site_resps is not None else None
+                        )
+                        prefetched_drive: HttpResponse | None = None
+                        if (
+                            prefetched_site is not None
+                            and prefetched_site.ok
+                            and drive_resps is not None
+                        ):
+                            try:
+                                sid = str(prefetched_site.json().get("id", ""))
+                                prefetched_drive = drive_resps.get(sid)
+                            except ValueError:
+                                prefetched_drive = None
+                        return await msft_validator.validate_site(
+                            norm,
+                            expect_root_collection=expect_root,
+                            expected_library=_pick(rr.raw_row, "Source SPLibrary"),
+                            expected_list=_pick(rr.raw_row, "Source SPList"),
+                            source_folder_path=_pick(rr.raw_row, "Source Folder Path"),
+                            prefetched_site_resp=prefetched_site,
+                            prefetched_drive_resp=prefetched_drive,
+                        )
+                    return await msft_validator.validate_onedrive_account(rr.source)
+
+                async def _dst_task() -> list[Finding]:
+                    target_user = _pick(
+                        rr.raw_row, "Target GUser", "Destination Email", "Target Identity"
+                    )
+                    shared_drive_id, folder_id = _resolve_drive_targets(rr.raw_row)
+                    return await google_validator.validate_target(
+                        target_user, shared_drive_id=shared_drive_id, folder_id=folder_id
+                    )
+
+                try:
+                    src_findings, dst_findings = await asyncio.gather(_src_task(), _dst_task())
+                    for f in src_findings:
+                        rr.add(f)
+                    for f in dst_findings:
+                        rr.add(f)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    rr.add(
+                        Finding(
+                            code=IssueCode.CONNECTION_ERROR,
+                            severity=Severity.ERROR,
+                            side=Side.CONNECTION,
+                            message=(
+                                f"Unexpected error validating row {rr.row_number}: "
+                                f"{type(exc).__name__}: {exc}"
+                            ),
+                            remediation="Retry this row or inspect network/API responses.",
+                        )
+                    )
+
+                if ckpt_writer is not None:
+                    ckpt_writer.record_row(rr)
+
+                completed += 1
+                status = rr.status
+                if status == "FAIL":
+                    failed += 1
+                elif status == "WARN":
+                    warned += 1
+                else:
+                    passed += 1
+                if on_progress is not None:
+                    on_progress(
+                        ValidationProgress(
+                            total=total_rows,
+                            completed=completed,
+                            passed=passed,
+                            warned=warned,
+                            failed=failed,
+                            current_source=rr.source,
+                            current_target=rr.target,
+                        )
+                    )
 
             await run_bounded(
-                url_chunks,
-                _resolve_chunk,
-                concurrency=min(concurrency, 16),
-                cancel_event=cancel_event,
+                wave_rows, _check_row, concurrency=concurrency, cancel_event=cancel_event
             )
-            if cancel_event is not None and cancel_event.is_set():
-                break
 
-            # Phase 2: Batch-fetch default drives for resolved OneDrive or Source Folder Path sites.
-            drive_site_ids: list[str] = []
-            for rr in wave:
-                if rr.row_number not in normalized_by_row:
-                    continue
-                if _pick(rr.raw_row, "Source SPLibrary"):
-                    continue
-                norm = normalized_by_row[rr.row_number]
-                needs_default_drive = bool(
-                    _pick(rr.raw_row, "Source Folder Path")
-                    or norm.folder_path
-                    or (norm.is_onedrive and config.sp_od.validate_onedrive_provisioning)
-                )
-                if not needs_default_drive:
-                    continue
-                s_resp = site_resps.get(norm.normalized)
-                if s_resp is not None and s_resp.ok:
-                    try:
-                        sid = str(s_resp.json().get("id", ""))
-                        if sid:
-                            drive_site_ids.append(sid)
-                    except ValueError:
-                        pass
+        if use_batch:
+            for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                wave = valid_rows[start : start + BATCH_WAVE_SIZE]
+                # Deduplicate repeated site URLs within the wave (e.g. multiple folders on same site).
+                unique_urls_by_norm: dict[str, NormalizedSpUrl] = {}
+                for rr in wave:
+                    if rr.row_number in normalized_by_row:
+                        norm = normalized_by_row[rr.row_number]
+                        unique_urls_by_norm.setdefault(norm.normalized, norm)
+                wave_urls = list(unique_urls_by_norm.values())
+                site_resps: dict[str, HttpResponse] = {}
+                url_chunks = [wave_urls[i : i + 20] for i in range(0, len(wave_urls), 20)]
 
-            drive_resps: dict[str, HttpResponse] = {}
-            if drive_site_ids:
-                sid_chunks = [
-                    drive_site_ids[i : i + 20] for i in range(0, len(drive_site_ids), 20)
-                ]
-
-                async def _drive_chunk(
-                    chunk: list[str],
-                    _target: dict[str, HttpResponse] = drive_resps,
+                async def _resolve_chunk(
+                    chunk: list[NormalizedSpUrl],
+                    _target: dict[str, HttpResponse] = site_resps,
                 ) -> None:
-                    res = await msft_validator.batch_fetch_default_drives(
-                        chunk, cancel_event=cancel_event
-                    )
-                    _target.update(res)
+                    try:
+                        res = await msft_validator.batch_resolve_sites(
+                            chunk, cancel_event=cancel_event
+                        )
+                        _target.update(res)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        _LOG.debug("SP/OD site $batch chunk failed; falling back per row: %s", exc)
 
                 await run_bounded(
-                    sid_chunks,
-                    _drive_chunk,
+                    url_chunks,
+                    _resolve_chunk,
                     concurrency=min(concurrency, 16),
                     cancel_event=cancel_event,
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     break
 
-            await _process_wave(wave, site_resps, drive_resps)
-    else:
-        await _process_wave(valid_rows, None, None)
+                # Phase 2: Batch-fetch unique default drives for OneDrive or Source Folder Path sites.
+                drive_site_ids_raw: list[str] = []
+                for rr in wave:
+                    if rr.row_number not in normalized_by_row:
+                        continue
+                    if _pick(rr.raw_row, "Source SPLibrary"):
+                        continue
+                    norm = normalized_by_row[rr.row_number]
+                    needs_default_drive = bool(
+                        _pick(rr.raw_row, "Source Folder Path")
+                        or norm.folder_path
+                        or (norm.is_onedrive and config.sp_od.validate_onedrive_provisioning)
+                    )
+                    if not needs_default_drive:
+                        continue
+                    s_resp = site_resps.get(norm.normalized)
+                    if s_resp is not None and s_resp.ok:
+                        try:
+                            sid = str(s_resp.json().get("id", ""))
+                            if sid:
+                                drive_site_ids_raw.append(sid)
+                        except ValueError:
+                            pass
+                drive_site_ids = list(dict.fromkeys(drive_site_ids_raw))
+
+                drive_resps: dict[str, HttpResponse] = {}
+                if drive_site_ids:
+                    sid_chunks = [
+                        drive_site_ids[i : i + 20] for i in range(0, len(drive_site_ids), 20)
+                    ]
+
+                    async def _drive_chunk(
+                        chunk: list[str],
+                        _target: dict[str, HttpResponse] = drive_resps,
+                    ) -> None:
+                        try:
+                            res = await msft_validator.batch_fetch_default_drives(
+                                chunk, cancel_event=cancel_event
+                            )
+                            _target.update(res)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            _LOG.debug("SP/OD drive $batch chunk failed; falling back per row: %s", exc)
+
+                    await run_bounded(
+                        sid_chunks,
+                        _drive_chunk,
+                        concurrency=min(concurrency, 16),
+                        cancel_event=cancel_event,
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+
+                await _process_wave(wave, site_resps, drive_resps)
+        else:
+            await _process_wave(valid_rows, None, None)
 
     if cancel_event is not None and cancel_event.is_set():
         report.cancelled = True

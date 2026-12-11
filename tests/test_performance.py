@@ -7,6 +7,7 @@ import base64
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -17,9 +18,15 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fakes import FakeGoogleAuth, FakeHttpClient, FakeMsftAuth, json_response
 from validator.auth.google_dwd import GoogleDwdTokenProvider
 from validator.clients.http import HttpResponse
+from validator.core.checkpoint import load_checkpoint
 from validator.core.config import AppConfig, GoogleConfig, McctConfig, MsftConfig, SpOdConfig
 from validator.core.models import IssueCode
-from validator.core.rate_limiter import run_bounded
+from validator.core.rate_limiter import (
+    AdaptiveThrottle,
+    compute_backoff_seconds,
+    parse_retry_after_seconds,
+    run_bounded,
+)
 from validator.workloads.mcct.google_mcct import GoogleMcctValidator
 from validator.workloads.mcct.runner import run_mcct_validation
 from validator.workloads.msft_common import BatchSubrequest, execute_graph_batch
@@ -711,6 +718,414 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
                     t_admin,
                 )
                 self.assertEqual(call_count, calls_before)
+
+    async def test_mcct_dynamic_batch_sizing_for_single_enabled_service(self) -> None:
+        # 40 users with ONLY 1 service enabled (mail) -> 20 users per $batch POST -> exactly 2 POSTs (not 8!).
+        msft_users = [
+            {
+                "id": f"uid-{i}",
+                "userPrincipalName": f"u{i}@contoso.com",
+                "mail": f"u{i}@contoso.com",
+                "proxyAddresses": [f"SMTP:u{i}@contoso.com"],
+                "accountEnabled": True,
+                "assignedLicenses": [{"skuId": "e3"}],
+                "assignedPlans": [{"service": "exchange", "capabilityStatus": "Enabled"}],
+            }
+            for i in range(40)
+        ]
+        google_users = [
+            {
+                "primaryEmail": f"u{i}@g.com",
+                "suspended": False,
+                "archived": False,
+                "orgUnitPath": "/Sales",
+            }
+            for i in range(40)
+        ]
+        batch_sizes: list[int] = []
+
+        def handler(method, url, headers, params, json_body=None):
+            if url == "https://graph.microsoft.com/v1.0/users":
+                return json_response(200, {"value": msft_users})
+            if url.endswith("/$batch"):
+                reqs = (json_body or {}).get("requests") or []
+                batch_sizes.append(len(reqs))
+                return json_response(
+                    200,
+                    {
+                        "responses": [
+                            {"id": r["id"], "status": 200, "headers": {}, "body": {"value": []}}
+                            for r in reqs
+                        ]
+                    },
+                )
+            if url == "https://admin.googleapis.com/admin/directory/v1/users":
+                return json_response(200, {"users": google_users})
+            if "/product/101034/users" in url:
+                return json_response(200, {"items": []})
+            return json_response(200, {"items": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "mcct40.csv"
+            lines = ["Source Exchange Email,Target GUser"] + [
+                f"u{i}@contoso.com,u{i}@g.com" for i in range(40)
+            ]
+            csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cfg = AppConfig(
+                msft=MsftConfig(
+                    tenant_id="t",
+                    client_id="c",
+                    client_secret="s",
+                    use_graph_batch=True,
+                    graph_batch_threshold=5,
+                    bulk_prefetch_threshold=25,
+                ),
+                google=GoogleConfig(
+                    service_account_json="sa.json",
+                    super_admin_email="admin@g.com",
+                    bulk_prefetch_threshold=25,
+                ),
+                mcct=McctConfig(enabled_services=("mail",)),
+            )
+            http = FakeHttpClient(handler)  # type: ignore[arg-type]
+            report = await run_mcct_validation(
+                csv_path, cfg, http, FakeMsftAuth(), FakeGoogleAuth(), deep_probe_mode="per_ou"
+            )
+
+        self.assertEqual(len(report.rows), 40)
+        self.assertTrue(all(r.status == "PASS" for r in report.rows))
+        self.assertEqual(batch_sizes, [20, 20])
+
+    async def test_sp_od_wave_deduplicates_repeated_site_urls_and_default_drives(self) -> None:
+        # 10 rows targeting 10 distinct sibling folders on the SAME SharePoint site:
+        # wave batching must resolve the site ONCE and fetch the default drive ONCE!
+        site_batch_urls: list[str] = []
+        drive_batch_urls: list[str] = []
+
+        def handler(method, url, headers, params, json_body=None):
+            if url.endswith("/$batch"):
+                reqs = (json_body or {}).get("requests") or []
+                resps = []
+                for r in reqs:
+                    rel = str(r["url"])
+                    if "/drive?" in rel or rel.endswith("/drive"):
+                        drive_batch_urls.append(rel)
+                        resps.append(
+                            {
+                                "id": r["id"],
+                                "status": 200,
+                                "body": {"id": "drv-eng", "quota": {"state": "normal"}},
+                            }
+                        )
+                    else:
+                        site_batch_urls.append(rel)
+                        resps.append(
+                            {
+                                "id": r["id"],
+                                "status": 200,
+                                "body": {
+                                    "id": "site-eng",
+                                    "webUrl": "https://contoso.sharepoint.com/sites/eng",
+                                },
+                            }
+                        )
+                return json_response(200, {"responses": resps})
+            if "/drives/drv-eng/root:/Folder" in url:
+                return json_response(200, {"id": "fld-ok", "folder": {}})
+            if "/admin/directory/v1/users/" in url:
+                return json_response(
+                    200,
+                    {
+                        "primaryEmail": "mig@g.com",
+                        "suspended": False,
+                        "archived": False,
+                        "orgUnitPath": "/Admins",
+                    },
+                )
+            if "licensing.googleapis.com" in url:
+                return json_response(404, {})
+            if "/drive/v3/drives/" in url:
+                return json_response(
+                    200, {"id": "0A_SD", "capabilities": {"canAddChildren": True}}
+                )
+            if "/permissions" in url:
+                return json_response(
+                    200, {"permissions": [{"emailAddress": "mig@g.com", "role": "organizer"}]}
+                )
+            return json_response(200, {"files": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sp10.csv"
+            lines = [
+                "Source SharePoint URL,Target GUser,Target Drive FolderID,Source Folder Path,Target Custom Folder Path"
+            ] + [
+                f"https://contoso.sharepoint.com/sites/eng,mig@g.com,0A_SD,Folder{i},"
+                for i in range(1, 11)
+            ]
+            csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cfg = AppConfig(
+                msft=MsftConfig(
+                    tenant_id="t",
+                    client_id="c",
+                    client_secret="s",
+                    use_graph_batch=True,
+                    graph_batch_threshold=5,
+                ),
+                google=GoogleConfig(service_account_json="sa.json", super_admin_email="admin@g.com"),
+                sp_od=SpOdConfig(check_target_permissions=True),
+            )
+            http = FakeHttpClient(handler)  # type: ignore[arg-type]
+            report = await run_sp_od_validation(
+                csv_path, cfg, http, FakeMsftAuth(), FakeGoogleAuth(), deep_probe_mode="per_ou"
+            )
+
+        self.assertEqual(len(report.rows), 10)
+        self.assertTrue(all(r.status == "PASS" for r in report.rows))
+        self.assertEqual(len(site_batch_urls), 1)
+        self.assertEqual(len(drive_batch_urls), 1)
+
+    async def test_compute_backoff_http_date_120s_cap_and_adaptive_throttle(self) -> None:
+        now = datetime(2026, 12, 11, 19, 20, 0, tzinfo=timezone.utc)
+        # RFC 7231 HTTP-date 60s in the future
+        http_date = "Fri, 11 Dec 2026 19:21:00 GMT"
+        self.assertAlmostEqual(parse_retry_after_seconds(http_date, now=now) or 0.0, 60.0, places=2)
+        b_date = compute_backoff_seconds(0, http_date, now=now)
+        self.assertGreaterEqual(b_date, 60.0)
+        self.assertLessEqual(b_date, 61.0)
+
+        # Explicit 90s server Retry-After honored (not capped at 30s), while 300s clamps to 120s.
+        b_90 = compute_backoff_seconds(0, "90")
+        self.assertGreaterEqual(b_90, 90.0)
+        self.assertLessEqual(b_90, 91.0)
+        self.assertEqual(compute_backoff_seconds(0, "300"), 120.0)
+        self.assertEqual(compute_backoff_seconds(0, "0"), 0.0)
+
+        # AdaptiveThrottle ramps up on 429 and decays cleanly back to 0 on 2xx successes.
+        throttle = AdaptiveThrottle(step_s=0.2, max_delay_s=1.0, decay=0.5)
+        self.assertEqual(throttle.current_delay("graph.microsoft.com"), 0.0)
+        throttle.record_429("graph.microsoft.com")
+        throttle.record_429("graph.microsoft.com")
+        self.assertAlmostEqual(throttle.current_delay("graph.microsoft.com"), 0.4, places=3)
+        for _ in range(10):
+            throttle.record_success("graph.microsoft.com")
+        self.assertEqual(throttle.current_delay("graph.microsoft.com"), 0.0)
+
+    async def test_graph_batch_eliminates_double_retry_multiplication(self) -> None:
+        attempts = 0
+
+        def handler(method, url, headers, params, json_body=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return HttpResponse(status=429, body="{}", headers={"retry-after": "0"})
+            reqs = (json_body or {}).get("requests") or []
+            return json_response(
+                200,
+                {
+                    "responses": [
+                        {"id": r["id"], "status": 200, "headers": {}, "body": {"ok": True}}
+                        for r in reqs
+                    ]
+                },
+            )
+
+        http = FakeHttpClient(handler)  # type: ignore[arg-type]
+
+        async def _hdr() -> dict[str, str]:
+            return {"Authorization": "Bearer tok"}
+
+        res = await execute_graph_batch(
+            http,
+            "https://graph.microsoft.com/v1.0",
+            _hdr,
+            [BatchSubrequest(id="0", url="/users/u0/mailFolders/inbox")],
+            max_retries=2,
+        )
+        self.assertEqual(attempts, 2)
+        self.assertTrue(res["0"].ok)
+        # Outer HTTP client MUST receive max_retries=0 so retries never multiply!
+        self.assertEqual(http.max_retries_args, [0, 0])
+
+    async def test_runners_isolate_unexpected_per_row_exceptions(self) -> None:
+        def mcct_handler(method, url, headers, params):
+            if "boom%40contoso.com" in url:
+                raise RuntimeError("simulated unexpected socket boom")
+            if "/users/" in url and url.endswith("contoso.com"):
+                email = url.rsplit("/", 1)[-1].replace("%40", "@")
+                return json_response(
+                    200,
+                    {
+                        "id": email,
+                        "userPrincipalName": email,
+                        "mail": email,
+                        "proxyAddresses": [f"SMTP:{email}"],
+                        "accountEnabled": True,
+                        "assignedLicenses": [{"skuId": "e3"}],
+                        "assignedPlans": [{"service": "exchange", "capabilityStatus": "Enabled"}],
+                    },
+                )
+            if "/admin/directory/v1/users/" in url:
+                return json_response(
+                    200,
+                    {
+                        "primaryEmail": "ok@g.com",
+                        "suspended": False,
+                        "archived": False,
+                        "orgUnitPath": "/",
+                    },
+                )
+            if "licensing.googleapis.com" in url:
+                return json_response(404, {})
+            return json_response(200, {"value": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mcct_csv = Path(tmp) / "mcct_err.csv"
+            mcct_csv.write_text(
+                "Source Exchange Email,Target GUser\n"
+                "boom@contoso.com,u1@g.com\n"
+                "good@contoso.com,u2@g.com\n",
+                encoding="utf-8",
+            )
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s"),
+                google=GoogleConfig(service_account_json="sa.json", super_admin_email="admin@g.com"),
+                mcct=McctConfig(enabled_services=("mail",)),
+            )
+            rep = await run_mcct_validation(
+                mcct_csv, cfg, FakeHttpClient(mcct_handler), FakeMsftAuth(), FakeGoogleAuth()
+            )
+            self.assertEqual(len(rep.rows), 2)
+            self.assertEqual(rep.rows[0].status, "FAIL")
+            self.assertEqual(rep.rows[0].findings[0].code, IssueCode.CONNECTION_ERROR)
+            self.assertEqual(rep.rows[1].status, "PASS")
+
+            # Also verify SP/OD per-row isolation
+            def sp_handler(method, url, headers, params):
+                if "boom-site" in url:
+                    raise RuntimeError("simulated sp boom")
+                if "/sites/" in url:
+                    return json_response(
+                        200, {"id": "sid-ok", "webUrl": "https://contoso.sharepoint.com/sites/good"}
+                    )
+                if "/admin/directory/v1/users/" in url:
+                    return json_response(
+                        200,
+                        {"primaryEmail": "u@g.com", "suspended": False, "archived": False, "orgUnitPath": "/"},
+                    )
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                return json_response(200, {"files": []})
+
+            sp_csv = Path(tmp) / "sp_err.csv"
+            sp_csv.write_text(
+                "Source SharePoint URL,Target GUser,Target Drive FolderID,Source Folder Path,Target Custom Folder Path\n"
+                "https://contoso.sharepoint.com/sites/boom-site,u1@g.com,,,\n"
+                "https://contoso.sharepoint.com/sites/good,u2@g.com,,,\n",
+                encoding="utf-8",
+            )
+            rep_sp = await run_sp_od_validation(
+                sp_csv, cfg, FakeHttpClient(sp_handler), FakeMsftAuth(), FakeGoogleAuth()
+            )
+            self.assertEqual(len(rep_sp.rows), 2)
+            self.assertEqual(rep_sp.rows[0].status, "FAIL")
+            self.assertEqual(rep_sp.rows[0].findings[0].code, IssueCode.CONNECTION_ERROR)
+            self.assertEqual(rep_sp.rows[1].status, "PASS")
+
+    async def test_checkpoint_incremental_save_and_resume_skips_completed_rows(self) -> None:
+        def make_handler():
+            def handler(method, url, headers, params):
+                if "/users/" in url and url.endswith("contoso.com"):
+                    email = url.rsplit("/", 1)[-1].replace("%40", "@")
+                    return json_response(
+                        200,
+                        {
+                            "id": email,
+                            "userPrincipalName": email,
+                            "mail": email,
+                            "proxyAddresses": [f"SMTP:{email}"],
+                            "accountEnabled": True,
+                            "assignedLicenses": [{"skuId": "e3"}],
+                            "assignedPlans": [{"service": "exchange", "capabilityStatus": "Enabled"}],
+                        },
+                    )
+                if "/admin/directory/v1/users/" in url:
+                    return json_response(
+                        200,
+                        {"primaryEmail": "u@g.com", "suspended": False, "archived": False, "orgUnitPath": "/"},
+                    )
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                return json_response(200, {"value": []})
+
+            return handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "mcct4.csv"
+            csv_path.write_text(
+                "Source Exchange Email,Target GUser\n"
+                "u1@contoso.com,u1@g.com\n"
+                "u2@contoso.com,u2@g.com\n"
+                "u3@contoso.com,u3@g.com\n"
+                "u4@contoso.com,u4@g.com\n",
+                encoding="utf-8",
+            )
+            ckpt = Path(tmp) / "run.ckpt.jsonl"
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s", concurrency=1),
+                google=GoogleConfig(
+                    service_account_json="sa.json", super_admin_email="admin@g.com", concurrency=1
+                ),
+                mcct=McctConfig(enabled_services=("mail",)),
+            )
+
+            # Run 1: cancel after 2 rows complete -> checkpoint saves rows 2 and 3.
+            cancel = asyncio.Event()
+
+            def on_prog(p):
+                if p.completed >= 2:
+                    cancel.set()
+
+            rep1 = await run_mcct_validation(
+                csv_path,
+                cfg,
+                FakeHttpClient(make_handler()),
+                FakeMsftAuth(),
+                FakeGoogleAuth(),
+                on_progress=on_prog,
+                cancel_event=cancel,
+                checkpoint_path=ckpt,
+            )
+            self.assertTrue(rep1.cancelled)
+
+            # Simulate an incomplete/corrupt trailing JSON line from a crash mid-write.
+            with ckpt.open("a", encoding="utf-8") as fh:
+                fh.write('{"type":"row","row_number":999,"truncated":')
+
+            loaded = load_checkpoint(ckpt, expected_workload="mcct")
+            self.assertEqual(set(loaded.keys()), {2, 3})
+
+            # Wrong workload guard raises ValueError cleanly.
+            with self.assertRaises(ValueError):
+                load_checkpoint(ckpt, expected_workload="sp-od")
+
+            # Run 2 (Resume): skips rows 2 & 3 completely and ONLY queries u3 & u4!
+            http2 = FakeHttpClient(make_handler())
+            rep2 = await run_mcct_validation(
+                csv_path,
+                cfg,
+                http2,
+                FakeMsftAuth(),
+                FakeGoogleAuth(),
+                checkpoint_path=ckpt,
+            )
+            self.assertFalse(rep2.cancelled)
+            self.assertEqual(len(rep2.rows), 4)
+            self.assertTrue(all(r.status == "PASS" for r in rep2.rows))
+            queried_urls = " ".join(u for _, u, _ in http2.calls)
+            self.assertNotIn("u1%40contoso.com", queried_urls)
+            self.assertNotIn("u2%40contoso.com", queried_urls)
+            self.assertIn("u3%40contoso.com", queried_urls)
+            self.assertIn("u4%40contoso.com", queried_urls)
 
 
 if __name__ == "__main__":
