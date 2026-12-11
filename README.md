@@ -29,15 +29,19 @@ Validate source Microsoft 365 environments (**Exchange Online MCCT** and **Share
 ### Install & Launch
 
 ```bash
-# 1. Create and activate a virtual environment
+# 1. Clone the repository
+git clone https://github.com/OskarYescas/pre-validation-migration-tool.git
+cd pre-validation-migration-tool
+
+# 2. Create and activate a virtual environment
 python3 -m venv .venv
 source .venv/bin/activate        # macOS / Linux
 # .venv\Scripts\activate         # Windows
 
-# 2. Install the package (including dev/test tools)
+# 3. Install the package (including dev/test tools)
 pip install -e ".[dev]"
 
-# 3. Launch the Desktop UI
+# 4. Launch the Desktop UI
 msft-gws-ui
 # Or double-click:
 #   macOS:   scripts/launch_ui.command
@@ -255,13 +259,3 @@ ruff check src tests
 # Run full automated unit & performance test suite
 pytest -v
 ```
-
----
-
-## Security & Git Hygiene
-
-The included `.gitignore` automatically excludes sensitive files and local artifacts so credentials and customer data are never committed:
-
-- `config/settings.yaml` and `config/profiles/` (tenant IDs, client secrets, admin emails)
-- Service account keys (`*-sa-key.json`, `*-service-account*.json`, `*.pfx`, `*.pem`, `*.key`)
-- Generated validation reports (`reports/`) and local scripts/environments (`.venv/`, `setup_gws_validator.sh`, `.env*`, `.DS_Store`)
