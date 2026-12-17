@@ -229,7 +229,7 @@ class BaseWorkloadView(ctk.CTkFrame):
         self._progress_bar.set(0.0)
         self._progress_bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
 
-        self._log_box = ctk.CTkTextbox(prog_card, font=theme.font_mono(), wrap="word")
+        self._log_box = ctk.CTkTextbox(prog_card, height=120, font=theme.font_mono(), wrap="word")
         self._log_box.configure(state="disabled")
         self._log_box.grid(row=3, column=0, sticky="nsew", padx=14, pady=(0, 14))
 
@@ -336,10 +336,14 @@ class BaseWorkloadView(ctk.CTkFrame):
         if running:
             self._run_live_btn.configure(state="disabled", text="Running...")
             self._revalidate_btn.configure(state="disabled")
+            self._open_report_btn.configure(state="disabled", text="View Full Report →")
         else:
             self._run_live_btn.configure(
                 state="disabled" if self._csv_has_blocking_error else "normal",
                 text="Run Live Validation",
+            )
+            self._open_report_btn.configure(
+                state="normal" if self._last_report is not None else "disabled"
             )
         self._cancel_btn.configure(state="normal" if running else "disabled")
 
@@ -361,7 +365,15 @@ class BaseWorkloadView(ctk.CTkFrame):
             summary["failed_rows"],
         )
         self._progress_bar.set(0.0)
-        self._open_report_btn.configure(state="normal")
+        has_offline_issues = (
+            has_blocking or summary["failed_rows"] > 0 or summary["warning_count"] > 0
+        )
+        if has_offline_issues:
+            self._open_report_btn.configure(state="normal", text="View CSV Issues →")
+        else:
+            # Keep disabled after a clean offline syntax check so users don't export an
+            # all-PASS offline report thinking it came from live tenant validation.
+            self._open_report_btn.configure(state="disabled", text="View Full Report →")
         self._revalidate_btn.configure(state="disabled")
 
         if has_blocking:
@@ -461,6 +473,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             self._merge_previous_report = self._last_report
         else:
             self._merge_previous_report = None
+            # Clear stale offline/prior report so View Full Report can never open it mid-run.
+            self._last_report = None
 
         self._clear_log()
         self._run_started_mono = time.monotonic()
@@ -568,7 +582,7 @@ class BaseWorkloadView(ctk.CTkFrame):
                         f"{rate_str}"
                     )
 
-        if self._task.is_running or not self._task.events.empty():
+        if self._task.has_pending_work():
             self.after(80, self._poll_worker)
 
     def _apply_finished_report(self, report: ValidationReport) -> None:
@@ -597,7 +611,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             text=(
                 f"{status_prefix}: {summary['passed_rows']:,} PASS, "
                 f"{summary['warned_rows']:,} WARN, {summary['failed_rows']:,} FAIL "
-                f"({summary['error_count']:,} error(s), {summary['warning_count']:,} warning(s))."
+                f"({summary['error_count']:,} error(s), {summary['warning_count']:,} warning(s)) "
+                "— click 'View Full Report →' to inspect & export."
             )
         )
         if report.global_findings:
@@ -625,10 +640,12 @@ class BaseWorkloadView(ctk.CTkFrame):
             f"{summary['warned_rows']:,} WARN | {summary['failed_rows']:,} FAIL."
         )
 
-        self._open_report_btn.configure(state="normal")
+        self._open_report_btn.configure(state="normal", text="View Full Report →")
         has_retryable = any(r.status in {"FAIL", "WARN"} for r in report.rows)
         self._revalidate_btn.configure(state="normal" if has_retryable else "disabled")
 
     def _open_last_report(self) -> None:
+        if self._task.is_running:
+            return
         if self._last_report is not None:
             self._on_open_report(self._last_report)

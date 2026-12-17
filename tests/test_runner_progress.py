@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fakes import FakeGoogleAuth, FakeHttpClient, FakeMsftAuth, json_response
 from validator.core.config import AppConfig, GoogleConfig, MsftConfig
@@ -202,6 +203,49 @@ class RunnerProgressAndWorkerTests(unittest.TestCase):
             self.assertTrue(got_done)
 
         self.assertEqual(results, [1, 2, 3])
+
+    def test_async_task_handle_never_drops_done_during_slow_loop_close(self) -> None:
+        """Regression test: slow loop.close() (e.g. Windows aiohttp shutdown) must not drop 'done'."""
+        real_new_loop = asyncio.new_event_loop
+
+        def _slow_close_loop() -> asyncio.AbstractEventLoop:
+            loop = real_new_loop()
+            orig_close = loop.close
+
+            def _delayed_close() -> None:
+                time.sleep(0.08)
+                orig_close()
+
+            loop.close = _delayed_close  # type: ignore[method-assign]
+            return loop
+
+        handle = AsyncTaskHandle()
+        got_done = False
+        payload = None
+
+        async def _coro(cancel_event: asyncio.Event, emit):
+            emit(WorkerEvent(kind="progress", payload="100%"))
+            return "final-report"
+
+        with mock.patch("validator_ui.worker.asyncio.new_event_loop", side_effect=_slow_close_loop):
+            handle.start(_coro)
+            # Mimic BaseWorkloadView._poll_worker strictly: stop polling once has_pending_work() is False.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                for ev in handle.drain_events():
+                    if ev.kind == "done":
+                        self.assertFalse(handle.is_running)
+                        got_done = True
+                        payload = ev.payload
+                if got_done:
+                    break
+                if not handle.has_pending_work():
+                    break
+                time.sleep(0.005)
+
+        self.assertTrue(got_done, "Poller stopped before receiving terminal 'done' event!")
+        self.assertEqual(payload, "final-report")
+        self.assertFalse(handle.has_pending_work())
 
 
 if __name__ == "__main__":

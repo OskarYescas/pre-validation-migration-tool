@@ -947,7 +947,7 @@ class ConnectionsView(ctk.CTkFrame):
             if ev.kind == "error":
                 self._finish_preflight(report=None, error_text=str(ev.payload))
                 return
-        if self._task.is_running or not self._task.events.empty():
+        if self._task.has_pending_work():
             self.after(100, self._poll_preflight)
 
     def _finish_preflight(

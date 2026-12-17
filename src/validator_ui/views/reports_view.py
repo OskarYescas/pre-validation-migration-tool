@@ -484,9 +484,14 @@ class ReportsView(ctk.CTkFrame):
         summary = report.summary()
 
         cancel_tag = " [CANCELLED — PARTIAL]" if report.cancelled else ""
+        offline_tag = (
+            " [OFFLINE CSV PRE-CHECK ONLY — NO LIVE CHECKS]"
+            if not report.checked_services and summary["workload"] in {"mcct", "sp-od"}
+            else ""
+        )
         self._meta_lbl.configure(
             text=(
-                f"Workload: {summary['workload'].upper()}{cancel_tag}  •  "
+                f"Workload: {summary['workload'].upper()}{offline_tag}{cancel_tag}  •  "
                 f"CSV: {summary['csv_path'] or '(n/a)'}  •  "
                 f"Finished: {summary['finished_at'] or summary['started_at']}"
             )

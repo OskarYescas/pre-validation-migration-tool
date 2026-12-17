@@ -6,6 +6,7 @@ import asyncio
 import queue
 import threading
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,11 @@ class AsyncTaskHandle:
         with self._lock:
             return self._running
 
+    def has_pending_work(self) -> bool:
+        """Atomically returns True while the task is running or still has unread events."""
+        with self._lock:
+            return self._running or not self.events.empty()
+
     def start(
         self,
         coro_factory: Callable[[asyncio.Event, Callable[[WorkerEvent], None]], Awaitable[Any]],
@@ -40,7 +46,11 @@ class AsyncTaskHandle:
             if self._running:
                 raise RuntimeError("A validation task is already running.")
             self._running = True
-        self.drain_events()
+            while True:
+                try:
+                    self.events.get_nowait()
+                except queue.Empty:
+                    break
 
         def _emit(event: WorkerEvent) -> None:
             self.events.put(event)
@@ -52,7 +62,7 @@ class AsyncTaskHandle:
             with self._lock:
                 self._loop = loop
                 self._cancel_event = cancel_event
-            terminal_event: WorkerEvent
+            terminal_event: WorkerEvent = WorkerEvent(kind="error", payload="Task terminated unexpectedly.")
             try:
                 result = loop.run_until_complete(coro_factory(cancel_event, _emit))
                 terminal_event = WorkerEvent(kind="done", payload=result)
@@ -60,12 +70,16 @@ class AsyncTaskHandle:
                 terminal_event = WorkerEvent(kind="error", payload=str(exc))
             finally:
                 with self._lock:
-                    self._running = False
                     self._loop = None
                     self._cancel_event = None
-                loop.close()
-            # Emit terminal event AFTER _running is False so immediate re-runs never hit a race.
-            _emit(terminal_event)
+                with suppress(Exception):
+                    loop.close()
+                # Atomically enqueue terminal event AND clear _running under the same lock so:
+                # 1) has_pending_work() can never see (_running=False, events empty) before "done" lands.
+                # 2) Once drain_events() yields "done", is_running is already False for immediate re-runs.
+                with self._lock:
+                    self.events.put(terminal_event)
+                    self._running = False
 
         self._thread = threading.Thread(target=_runner, daemon=True)
         self._thread.start()
@@ -79,9 +93,10 @@ class AsyncTaskHandle:
 
     def drain_events(self) -> list[WorkerEvent]:
         items: list[WorkerEvent] = []
-        while True:
-            try:
-                items.append(self.events.get_nowait())
-            except queue.Empty:
-                break
+        with self._lock:
+            while True:
+                try:
+                    items.append(self.events.get_nowait())
+                except queue.Empty:
+                    break
         return items
