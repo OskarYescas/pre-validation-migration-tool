@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import queue
 import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -63,10 +66,13 @@ class AsyncTaskHandle:
                 self._loop = loop
                 self._cancel_event = cancel_event
             terminal_event: WorkerEvent = WorkerEvent(kind="error", payload="Task terminated unexpectedly.")
+            _LOG.info("Background worker started")
             try:
                 result = loop.run_until_complete(coro_factory(cancel_event, _emit))
                 terminal_event = WorkerEvent(kind="done", payload=result)
+                _LOG.info("Background worker completed cleanly")
             except Exception as exc:  # noqa: BLE001
+                _LOG.exception("Background worker failed with unhandled exception")
                 terminal_event = WorkerEvent(kind="error", payload=str(exc))
             finally:
                 with self._lock:
@@ -89,6 +95,7 @@ class AsyncTaskHandle:
             loop = self._loop
             cancel_event = self._cancel_event
         if loop is not None and cancel_event is not None and not loop.is_closed():
+            _LOG.info("Background worker cancellation requested")
             loop.call_soon_threadsafe(cancel_event.set)
 
     def drain_events(self) -> list[WorkerEvent]:

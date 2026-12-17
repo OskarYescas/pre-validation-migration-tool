@@ -16,6 +16,7 @@ Validate source Microsoft 365 environments (**Exchange Online MCCT** and **Share
 - **One Clean CSV Template per Workload** — Standardized 2-column MCCT template and 5-column SharePoint/OneDrive template (matching Google Workspace's Data Import Tool format) with one-click export.
 - **Built for High Scale** — Bulk directory & license prefetch, Microsoft Graph `$batch` (20 probes per HTTP POST), **Smart OU** probing, native async RS256 Google DWD token signing, in-run SharePoint/OneDrive target deduplication, `O(N · depth)` URL conflict checking, auto-refreshing OAuth tokens for >1-hour runs, and a paginated 500-row/page Reports UI.
 - **Actionable Reports Overview Dashboard** — Clickable per-data-type readiness cards (`Accounts & CSV`, `Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`), plain-English **Key Takeaways**, remediation detail inspector, `.json` report reload, **Re-validate Failed/Warned Rows**, and sliced exports (**Full CSV/JSON**, **Failures-Only CSV**, **Clean PASS-Only CSV**).
+- **Troubleshooting Logs & Support Bundle** — Automatically writes secret-redacted rotating logs to `logs/validator.log`, auto-saves live report backups to `reports/`, and includes a one-click **Export Support Bundle (`.zip`)** button in the bottom-left sidebar (with optional report inclusion — zero keys, tokens, or secrets are ever exported).
 
 ---
 

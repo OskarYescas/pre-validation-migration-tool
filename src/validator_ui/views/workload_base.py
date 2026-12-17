@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -11,7 +12,10 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from validator.core.diagnostics import autosave_report_json
 from validator.core.models import Severity, ValidationProgress, ValidationReport
+
+_LOG = logging.getLogger(__name__)
 from validator_ui import theme
 from validator_ui.profiles import TenantProfile
 from validator_ui.report_export import merge_revalidation_report
@@ -507,6 +511,12 @@ class BaseWorkloadView(ctk.CTkFrame):
             )
 
         self._task.start(_coro)
+        _LOG.info(
+            "UI started live validation (template=%s, profile=%s, revalidate_only=%s)",
+            self._template_key,
+            profile.name,
+            revalidate_only,
+        )
         self.after(80, self._poll_worker)
 
     def _cancel_run(self) -> None:
@@ -587,6 +597,11 @@ class BaseWorkloadView(ctk.CTkFrame):
 
     def _apply_finished_report(self, report: ValidationReport) -> None:
         self._last_report = report
+        autosaved_path: Path | None = None
+        if report.checked_services:
+            autosaved_path = autosave_report_json(report)
+            if autosaved_path is not None:
+                _LOG.info("Auto-saved live report backup to %s", autosaved_path.name)
         if self._on_report_ready is not None:
             self._on_report_ready(report)
         summary = report.summary()
@@ -639,6 +654,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             f"\nDone{dur_str}. Summary: {summary['passed_rows']:,} PASS | "
             f"{summary['warned_rows']:,} WARN | {summary['failed_rows']:,} FAIL."
         )
+        if autosaved_path is not None:
+            self._append_log(f"Backup auto-saved to: {autosaved_path}")
 
         self._open_report_btn.configure(state="normal", text="View Full Report →")
         has_retryable = any(r.status in {"FAIL", "WARN"} for r in report.rows)

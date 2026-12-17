@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from validator.core.rate_limiter import AdaptiveThrottle, compute_backoff_seconds
 
+_LOG = logging.getLogger(__name__)
 RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
 
 
@@ -123,6 +125,14 @@ class AiohttpClient:
                             attempt, resp_headers.get("retry-after")
                         )
                         self._throttle.record_429(host, delay)
+                        _LOG.warning(
+                            "HTTP 429 from %s (attempt %d/%d, retry_after=%s, backoff=%.2fs)",
+                            host,
+                            attempt + 1,
+                            retries + 1,
+                            resp_headers.get("retry-after"),
+                            delay,
+                        )
                         if attempt < retries:
                             await asyncio.sleep(delay)
                             continue

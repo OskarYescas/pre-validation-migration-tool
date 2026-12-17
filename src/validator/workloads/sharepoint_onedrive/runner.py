@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -356,7 +357,18 @@ async def run_sp_od_validation(
 
     msft_dir: MsftUserDirectory | None = None
     google_dir: GoogleUserDirectory | None = None
+    resolved_deep_mode = _resolve_deep_mode(config, deep_probe, deep_probe_mode)
+    run_t0 = time.monotonic()
+    _LOG.info(
+        "SP/OD live run started: total=%d pending=%d resumed=%d unique_g_targets=%d deep_mode=%s",
+        total_rows,
+        len(valid_rows),
+        len(resumed_rows),
+        len(unique_google_targets),
+        resolved_deep_mode,
+    )
     if should_prefetch_msft or should_prefetch_google:
+        pf_t0 = time.monotonic()
         msft_dir, google_dir = await asyncio.gather(
             prefetch_msft_users(http, config.msft, _get_msft_headers, cancel_event=cancel_event)
             if should_prefetch_msft
@@ -367,8 +379,12 @@ async def run_sp_od_validation(
             if should_prefetch_google
             else asyncio.sleep(0, result=None),
         )
-
-    resolved_deep_mode = _resolve_deep_mode(config, deep_probe, deep_probe_mode)
+        _LOG.info(
+            "SP/OD prefetch finished in %.2fs: msft=%s google=%s",
+            time.monotonic() - pf_t0,
+            f"{msft_dir.user_count} users" if msft_dir is not None else "fallback/skipped",
+            f"{google_dir.user_count} users" if google_dir is not None else "fallback/skipped",
+        )
     msft_validator = MsftSpOdValidator(
         http,
         config.msft,
@@ -468,6 +484,13 @@ async def run_sp_od_validation(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    _LOG.warning(
+                        "SP/OD row %d unexpected error: %s: %s",
+                        rr.row_number,
+                        type(exc).__name__,
+                        exc,
+                        exc_info=True,
+                    )
                     rr.add(
                         Finding(
                             code=IssueCode.CONNECTION_ERROR,
@@ -619,4 +642,13 @@ async def run_sp_od_validation(
                 )
             )
     report.finish()
+    _LOG.info(
+        "SP/OD live run finished in %.2fs: total=%d pass=%d warn=%d fail=%d cancelled=%s",
+        time.monotonic() - run_t0,
+        total_rows,
+        passed,
+        warned,
+        failed,
+        report.cancelled,
+    )
     return report

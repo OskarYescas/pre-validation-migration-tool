@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -231,7 +232,18 @@ async def run_mcct_validation(
         config.google.bulk_prefetch_threshold > 0
         and len(valid_rows) >= config.google.bulk_prefetch_threshold
     )
+    resolved_deep_mode = _resolve_deep_mode(config, deep_probe, deep_probe_mode)
+    run_t0 = time.monotonic()
+    _LOG.info(
+        "MCCT live run started: total=%d pending=%d resumed=%d services=%s deep_mode=%s",
+        total_rows,
+        len(valid_rows),
+        len(resumed_rows),
+        ",".join(config.mcct.enabled_services),
+        resolved_deep_mode,
+    )
     if should_prefetch_msft or should_prefetch_google:
+        pf_t0 = time.monotonic()
         prefetch_tasks = [
             prefetch_msft_users(http, config.msft, _get_msft_headers, cancel_event=cancel_event)
             if should_prefetch_msft
@@ -243,8 +255,12 @@ async def run_mcct_validation(
             else asyncio.sleep(0, result=None),
         ]
         msft_dir, google_dir = await asyncio.gather(*prefetch_tasks)
-
-    resolved_deep_mode = _resolve_deep_mode(config, deep_probe, deep_probe_mode)
+        _LOG.info(
+            "MCCT prefetch finished in %.2fs: msft=%s google=%s",
+            time.monotonic() - pf_t0,
+            f"{msft_dir.user_count} users" if msft_dir is not None else "fallback/skipped",
+            f"{google_dir.user_count} users" if google_dir is not None else "fallback/skipped",
+        )
     msft_validator = MsftExchangeValidator(
         http,
         config.msft,
@@ -310,6 +326,13 @@ async def run_mcct_validation(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    _LOG.warning(
+                        "MCCT row %d unexpected error: %s: %s",
+                        rr.row_number,
+                        type(exc).__name__,
+                        exc,
+                        exc_info=True,
+                    )
                     rr.add(
                         Finding(
                             code=IssueCode.CONNECTION_ERROR,
@@ -415,4 +438,13 @@ async def run_mcct_validation(
                 )
             )
     report.finish()
+    _LOG.info(
+        "MCCT live run finished in %.2fs: total=%d pass=%d warn=%d fail=%d cancelled=%s",
+        time.monotonic() - run_t0,
+        total_rows,
+        passed,
+        warned,
+        failed,
+        report.cancelled,
+    )
     return report

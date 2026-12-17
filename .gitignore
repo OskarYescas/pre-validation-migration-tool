@@ -8,6 +8,8 @@ build/
 .ruff_cache/
 .DS_Store
 reports/
+logs/
+*_support_*.zip
 *.ckpt.jsonl
 config/settings.yaml
 config/profiles/

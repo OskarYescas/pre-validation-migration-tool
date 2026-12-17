@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime, timezone
 from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Any
 
 import customtkinter as ctk
 
+from validator.core.diagnostics import (
+    configure_logging,
+    default_logs_dir,
+    export_support_bundle,
+)
 from validator.core.models import ValidationReport
+
+_LOG = logging.getLogger(__name__)
 from validator_ui import theme
 from validator_ui.profiles import ProfileManager, TenantProfile
 from validator_ui.views.connections_view import ConnectionsView
@@ -25,7 +36,16 @@ NAV_ITEMS: tuple[tuple[str, str], ...] = (
 class ValidatorApp(ctk.CTk):
     """Unified single-window CustomTkinter desktop app for MSFT -> GWS pre-migration validations."""
 
-    def __init__(self, profiles_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        profiles_dir: str | Path | None = None,
+        *,
+        logs_dir: str | Path | None = None,
+    ) -> None:
+        self._logs_dir = Path(logs_dir) if logs_dir is not None else default_logs_dir()
+        configure_logging(self._logs_dir)
+        _LOG.info("Launching MSFT -> Google Workspace Pre-Migration Validator UI")
+
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
         super().__init__()
@@ -40,6 +60,7 @@ class ValidatorApp(ctk.CTk):
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
         self._views: dict[str, ctk.CTkFrame] = {}
         self._active_view_key: str = ""
+        self._latest_live_report: ValidationReport | None = None
 
         # Auto-select first saved profile if one exists.
         saved = self._pm.list_profiles()
@@ -143,9 +164,22 @@ class ValidatorApp(ctk.CTk):
             btn.pack(fill="x", pady=3)
             self._nav_buttons[key] = btn
 
-        # Appearance mode selector at sidebar bottom
+        # Support bundle export + appearance mode selector at sidebar bottom
         footer = ctk.CTkFrame(sidebar, fg_color="transparent")
         footer.grid(row=5, column=0, sticky="ew", padx=14, pady=16)
+
+        self._export_bundle_btn = ctk.CTkButton(
+            footer,
+            text="Export Support Bundle",
+            height=30,
+            font=theme.font_small(),
+            fg_color=theme.NEUTRAL_BADGE_BG,
+            text_color=theme.TEXT_PRIMARY,
+            hover_color=theme.NAV_HOVER_BG,
+            command=self._export_support_bundle,
+        )
+        self._export_bundle_btn.pack(fill="x", pady=(0, 12))
+
         ctk.CTkLabel(
             footer,
             text="Appearance",
@@ -179,14 +213,14 @@ class ValidatorApp(ctk.CTk):
             get_active_profile=self.get_active_profile,
             on_open_connections=lambda: self.navigate_to("connections"),
             on_open_report=self.open_report,
-            on_report_ready=self._reports_view.load_report,
+            on_report_ready=self._on_live_report_ready,
         )
         self._sp_od_view = SpOdView(
             self._stage,
             get_active_profile=self.get_active_profile,
             on_open_connections=lambda: self.navigate_to("connections"),
             on_open_report=self.open_report,
-            on_report_ready=self._reports_view.load_report,
+            on_report_ready=self._on_live_report_ready,
         )
 
         self._views = {
@@ -284,6 +318,74 @@ class ValidatorApp(ctk.CTk):
             self._sp_od_view.refresh_active_profile_banner()
         elif view_key == "reports":
             self._reports_view.refresh_theme()
+
+    def _on_live_report_ready(self, report: ValidationReport) -> None:
+        self._latest_live_report = report
+        self._reports_view.load_report(report)
+
+    def _build_sanitized_profiles_summary(self) -> list[dict[str, Any]]:
+        """Returns secret-free boolean status metadata for all saved profiles."""
+        rows: list[dict[str, Any]] = []
+        for prof in self._pm.list_profiles():
+            sa_path = (prof.google.service_account_json or "").strip()
+            rows.append(
+                {
+                    "name": prof.name,
+                    "group": prof.group,
+                    "is_active": prof.id == self._active_profile_id,
+                    "verification_status": prof.verification_status,
+                    "last_verified_at": prof.last_verified_at,
+                    "save_secrets": prof.save_secrets,
+                    "has_tenant_id": bool((prof.msft.tenant_id or "").strip()),
+                    "has_client_id": bool((prof.msft.client_id or "").strip()),
+                    "has_client_secret": bool((prof.msft.client_secret or "").strip()),
+                    "has_cert_path": bool((prof.msft.cert_path or "").strip()),
+                    "has_sa_json_path": bool(sa_path),
+                    "sa_json_exists": bool(sa_path and Path(sa_path).is_file()),
+                    "has_super_admin_email": bool((prof.google.super_admin_email or "").strip()),
+                }
+            )
+        return rows
+
+    def _export_support_bundle(self) -> None:
+        include_report = False
+        if self._latest_live_report is not None:
+            include_report = bool(
+                messagebox.askyesno(
+                    "Include Latest Report?",
+                    "Include the latest validation report JSON in the support bundle?\n\n"
+                    "• Yes — includes source/target emails & findings (easiest for troubleshooting).\n"
+                    "• No — technical logs & system info only (no user emails).\n\n"
+                    "Passwords, client secrets, tokens, and private keys are NEVER included.",
+                )
+            )
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = filedialog.asksaveasfilename(
+            title="Save Support Bundle (.zip)",
+            defaultextension=".zip",
+            initialfile=f"validator_support_{ts}.zip",
+            filetypes=[("ZIP archive", "*.zip")],
+        )
+        if not dest:
+            return
+        try:
+            saved = export_support_bundle(
+                dest,
+                log_dir=self._logs_dir,
+                profiles_summary=self._build_sanitized_profiles_summary(),
+                latest_report=self._latest_live_report,
+                include_report=include_report,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOG.exception("Failed to export support bundle")
+            messagebox.showerror("Export Failed", f"Could not save support bundle:\n{exc}")
+            return
+        _LOG.info("Exported support bundle to %s (include_report=%s)", saved.name, include_report)
+        messagebox.showinfo(
+            "Support Bundle Saved",
+            f"Saved scrubbed troubleshooting bundle to:\n{saved}\n\n"
+            "Share this ZIP file for support (secrets and keys are automatically excluded).",
+        )
 
     def open_report(self, report: ValidationReport) -> None:
         self._reports_view.load_report(report)

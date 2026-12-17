@@ -12,6 +12,7 @@ from validator.auth.msft_graph import EntraIdTokenProvider
 from validator.clients.http import AiohttpClient
 from validator.core.config import load_config
 from validator.core.csv_engine import parse_and_validate_csv, validate_identity_rows
+from validator.core.diagnostics import configure_logging
 from validator.core.models import ValidationReport, Workload
 from validator.core.report import format_console_summary, write_reports
 from validator.workloads.mcct.runner import run_mcct_validation, validate_mcct_csv_offline
@@ -156,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(report, args.out)
 
     try:
+        configure_logging()
         report = asyncio.run(_run_live(args))
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
