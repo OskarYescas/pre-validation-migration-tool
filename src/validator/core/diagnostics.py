@@ -25,7 +25,7 @@ LOG_BACKUP_COUNT = 5
 _HANDLER_MARKER = "_msft_gws_validator_file_handler"
 
 _KEYED_SECRET_RE = re.compile(
-    r"""(["']?(?:client_secret|access_token|refresh_token|id_token|assertion|private_key|cert_password|password)["']?\s*[:=]\s*)(["']?)([^"'&,\s}\]]+)(\2)""",
+    r"""((["']?)\b(?:client_secret|access_token|refresh_token|id_token|assertion|private_key|cert_password|password)\2\s*[:=]\s*)(["']?)([^"'&,\s}\]]+)(\3)""",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}", re.IGNORECASE)
@@ -43,7 +43,7 @@ def redact_secrets(text: str) -> str:
     if not text:
         return text
     cleaned = _PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
-    cleaned = _KEYED_SECRET_RE.sub(r"\1\2[REDACTED]\4", cleaned)
+    cleaned = _KEYED_SECRET_RE.sub(r"\1\3[REDACTED]\5", cleaned)
     cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     cleaned = _ENTRA_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)

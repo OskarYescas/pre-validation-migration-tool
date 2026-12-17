@@ -167,6 +167,9 @@ class DiagnosticsTests(unittest.TestCase):
                 sys_info = json.loads(zf.read("system_info.json").decode("utf-8"))
                 self.assertIn("python_version", sys_info)
                 self.assertIn("os", sys_info)
+                # Ensure redactor does NOT clobber boolean `has_client_secret: true` in JSON!
+                prof_info = json.loads(zf.read("profiles_summary.json").decode("utf-8"))
+                self.assertTrue(prof_info[0]["has_client_secret"])
 
             # Bundle WITH report
             zip_with_rep = export_support_bundle(
