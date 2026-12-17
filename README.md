@@ -49,6 +49,36 @@ msft-gws-ui
 #   Windows: scripts/launch_ui.bat
 ```
 
+### Updating to the Latest Version
+
+If you already cloned and installed with `pip install -e ".[dev]"`, close the app and run:
+
+```bash
+git pull
+```
+
+Your saved tenant profiles (`config/profiles/`), logs, and reports stay untouched.
+
+---
+
+## What's New (Recent Updates)
+
+### December 17, 2026 — Reliability, Diagnostics & Multi-Tenant Polish
+- **One-Click `Export Support Bundle` & Automatic Debug Logs:** Added a button in the bottom-left sidebar that packages secret-redacted rotating logs (`logs/validator.log`), `system_info.json` (OS, Python, app version, Git commit), a sanitized profile status summary (booleans only — zero keys, UUIDs, file paths, or emails), and an optional copy of the latest report JSON into a single `.zip`.
+- **Automatic Live Report Backups:** Every completed (or cancelled) live run automatically writes a timestamped backup JSON to `reports/autosave_<workload>_<timestamp>.json` so results are never lost if the app is closed before exporting.
+- **Fixed Completion & Stale Offline Report Bug:** Fixed a race condition (most visible on Windows) where a completed run could miss its final handoff event and keep **View Full Report →** enabled on the earlier offline CSV pre-check. The button is now disabled after clean offline checks and during active runs, and offline reports are clearly labeled `[OFFLINE CSV PRE-CHECK ONLY — NO LIVE CHECKS]`.
+- **Accurate `SKIPPED` Status on Cancelled Runs:** Rows not reached before clicking **Cancel** are now marked `SKIPPED` (instead of `PASS`), excluded from `PASS` counts and **Export Clean PASS CSV**, and will no longer overwrite prior `FAIL` rows during a cancelled re-validation.
+- **Faster Prefetch on Very Large Tenants:** Added live `"Loading tenant directory..."` status updates during prefetch plus a wave-proportional page budget so validating a small wave (e.g., 2,000 rows) against a massive directory exits prefetch quickly and falls back to parallel direct lookups.
+- **Clearer Offline Overview Cards:** Offline CSV pre-checks now show only a single **CSV Pre-Check** card rather than `100% Ready` cards for Mail/Calendar/Contacts/Tasks/Drive.
+- **Exact Missing DWD Scope & Licensing API Check:** Connection preflight now probes scopes individually on failure to name the exact rejected DWD scope URL (including a hint that `apps.licensing` has no `.readonly` suffix) and verifies `licensing.googleapis.com` is enabled in GCP.
+- **UI & Windows Excel Polish:** Locked **Browse CSV** during active runs, added **`Profile: <name>`** to the Reports header, and switched full/failure CSV exports to UTF-8 with BOM (`utf-8-sig`) so accented names render cleanly in Windows Excel (keeping **Clean PASS CSV** as plain UTF-8 for upload compatibility).
+
+### December 11, 2026 — High-Scale Engine & Quota Safety
+- **Incremental JSONL Checkpointing & Resume (`--checkpoint`):** CLI runs now support crash-tolerant resume with automatic workload, CSV SHA-256 hash, and row source/target verification.
+- **Dynamic `$batch` Sizing & Wave Deduplication:** MCCT dynamically packs up to `20 / enabled_services` users per Microsoft Graph `$batch` POST; SharePoint/OneDrive deduplicates repeated site URLs and default drives within each wave.
+- **Adaptive Throttling & Retry Safety:** Added RFC 7231 HTTP-date `Retry-After` parsing (honored up to 120s with jitter), per-host adaptive `429` pacing, unified `$batch` retry budgeting (eliminating outer × inner retry multiplication), and per-row exception isolation so a single unexpected error never aborts a full run.
+- **Prefetch, Smart OU & LRU Hardening:** Incomplete/cancelled directory prefetches return `None` instead of partial indexes; primary addresses take precedence over secondary `smtp:` aliases; Smart OU mode requires 2-user confirmation before caching structural failures and never caches transient `429`/`5xx` errors; async Google DWD token cache uses true LRU eviction; added GitHub Actions CI (`ruff` + `pytest`).
+
 ---
 
 ## Tenant Credentials & Required Permissions
@@ -171,10 +201,12 @@ msft-gws-validator/
 │   │   ├── clients/
 │   │   │   └── http.py                    Pooled aiohttp client with Retry-After backoff
 │   │   ├── core/
+│   │   │   ├── checkpoint.py              Incremental JSONL checkpoint & resume (with SHA-256 guard)
 │   │   │   ├── config.py                  Dataclasses & YAML loader
 │   │   │   ├── csv_engine.py              Offline CSV checks & O(N·depth) SP URL conflict check
+│   │   │   ├── diagnostics.py             Secret-redacting rotating logs, autosave & support ZIP
 │   │   │   ├── models.py                  RowResult, Finding, IssueCode, Severity, Progress
-│   │   │   ├── rate_limiter.py            Fixed O(concurrency) worker pool & backoff helpers
+│   │   │   ├── rate_limiter.py            Fixed worker pool, HTTP-date Retry-After & adaptive throttle
 │   │   │   └── report.py                  Console summary + CSV/JSON writers
 │   │   └── workloads/
 │   │       ├── preflight.py               Live MSFT Graph roles & Google DWD preflight checks
@@ -234,6 +266,7 @@ msft-gws-validate sp-od --config config/settings.yaml --csv my_sites.csv --deep-
 Each row receives a status:
 - **`PASS`** — Ready for migration (no errors or warnings).
 - **`WARN`** — Likely migratable, review before launch (e.g., disabled source account, transient `429` throttle).
+- **`SKIPPED`** — Not checked because the run was cancelled before reaching this row (excluded from **Clean PASS CSV**).
 - **`FAIL`** — Fix before migration (blocking issue on CSV, Microsoft 365 source, or Google Workspace target).
 
 | Issue Code | Side | Meaning | Recommended Fix |
