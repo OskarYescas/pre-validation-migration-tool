@@ -16,6 +16,16 @@ from validator.workloads.msft_common import fetch_graph_pages
 BULK_USER_MAX_PAGES = 2000  # Up to ~2M users in Entra ID or ~1M users in Google Workspace.
 
 
+def compute_prefetch_page_budget(row_count: int) -> int:
+    """Caps sequential directory prefetch pages relative to CSV wave size.
+
+    Prevents stalling for several minutes downloading a 400K+ user tenant when validating
+    a small wave (e.g. 2,000 rows), while still prefetching the entire tenant whenever the
+    CSV covers a large share of the directory.
+    """
+    return min(BULK_USER_MAX_PAGES, max(20, row_count // 60))
+
+
 @dataclass(slots=True)
 class MsftUserDirectory:
     """In-memory index of Entra ID users keyed by lowercase UPN, mail, and proxyAddresses."""
@@ -57,6 +67,7 @@ async def prefetch_msft_users(
     *,
     cancel_event: asyncio.Event | None = None,
     max_pages: int = BULK_USER_MAX_PAGES,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> MsftUserDirectory | None:
     """Bulk-fetches Entra ID users ($top=999) into an O(1) lookup table (UPN + mail + aliases).
 
@@ -79,6 +90,7 @@ async def prefetch_msft_users(
         max_pages=max_pages,
         cancel_event=cancel_event,
         require_complete=True,
+        on_page=on_page,
     )
     if items is None or not resp.ok:
         return None
@@ -179,6 +191,7 @@ async def prefetch_google_directory(
     *,
     cancel_event: asyncio.Event | None = None,
     max_pages: int = BULK_USER_MAX_PAGES,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> GoogleUserDirectory | None:
     """Bulk-fetches Google Workspace users (maxResults=500) + AU/required license assignments.
 
@@ -191,7 +204,7 @@ async def prefetch_google_directory(
     seen_tokens: set[str] = set()
     completed_cleanly = False
 
-    for _ in range(max(1, max_pages)):
+    for page_idx in range(1, max(1, max_pages) + 1):
         if cancel_event is not None and cancel_event.is_set():
             return None
         params = {
@@ -214,6 +227,8 @@ async def prefetch_google_directory(
         for user in payload.get("users") or []:
             if isinstance(user, dict):
                 fetched_users.append(user)
+        if on_page is not None:
+            on_page(page_idx, len(fetched_users))
         next_token = payload.get("nextPageToken")
         if not isinstance(next_token, str) or not next_token:
             completed_cleanly = True

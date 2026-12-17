@@ -65,6 +65,7 @@ async def fetch_graph_pages(
     get_headers: Callable[[], Awaitable[dict[str, str]]] | None = None,
     cancel_event: asyncio.Event | None = None,
     require_complete: bool = False,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> tuple[list[dict[str, Any]] | None, HttpResponse]:
     """Fetches a Microsoft Graph collection following `@odata.nextLink` pagination.
 
@@ -109,6 +110,8 @@ async def fetch_graph_pages(
         page_items = payload.get("value") or []
         if isinstance(page_items, list):
             items.extend(item for item in page_items if isinstance(item, dict))
+        if on_page is not None:
+            on_page(len(seen_urls), len(items))
 
         raw_next = payload.get("@odata.nextLink")
         if isinstance(raw_next, str) and raw_next.strip():

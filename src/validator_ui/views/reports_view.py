@@ -196,8 +196,8 @@ class ReportsView(ctk.CTkFrame):
 
         self._status_filter = ctk.CTkOptionMenu(
             filter_card,
-            values=["ALL", "FAIL", "WARN", "PASS"],
-            width=88,
+            values=["ALL", "FAIL", "WARN", "SKIPPED", "PASS"],
+            width=96,
             command=lambda _: self._refresh_table(),
         )
         self._status_filter.set("ALL")
@@ -489,19 +489,21 @@ class ReportsView(ctk.CTkFrame):
             if not report.checked_services and summary["workload"] in {"mcct", "sp-od"}
             else ""
         )
+        profile_part = f"Profile: {summary['profile_name']}  •  " if summary.get("profile_name") else ""
         self._meta_lbl.configure(
             text=(
-                f"Workload: {summary['workload'].upper()}{offline_tag}{cancel_tag}  •  "
+                f"{profile_part}Workload: {summary['workload'].upper()}{offline_tag}{cancel_tag}  •  "
                 f"CSV: {summary['csv_path'] or '(n/a)'}  •  "
                 f"Finished: {summary['finished_at'] or summary['started_at']}"
             )
         )
+        skipped_part = f"  •  {summary['skipped_rows']:,} SKIPPED" if summary.get("skipped_rows") else ""
         self._totals_lbl.configure(
             text=(
                 f"Rows: {summary['total_rows']:,}  •  "
                 f"{summary['passed_rows']:,} PASS  •  "
                 f"{summary['warned_rows']:,} WARN  •  "
-                f"{summary['failed_rows']:,} FAIL  •  "
+                f"{summary['failed_rows']:,} FAIL{skipped_part}  •  "
                 f"{summary['error_count']:,} error(s)"
             )
         )
@@ -617,7 +619,7 @@ class ReportsView(ctk.CTkFrame):
             service=self._service_filter_key,
         )
 
-        status_rank = {"FAIL": 0, "WARN": 1, "PASS": 2}
+        status_rank = {"FAIL": 0, "WARN": 1, "SKIPPED": 2, "PASS": 3}
         if self._sort_col == "row":
             rows.sort(key=lambda r: r.row_number, reverse=self._sort_reverse)
         elif self._sort_col == "status":
@@ -683,11 +685,18 @@ class ReportsView(ctk.CTkFrame):
                         }
                     )
                 )
+            elif rr.status == "SKIPPED":
+                data_types = "Not Checked"
             else:
                 data_types = "All Ready"
             sides = ", ".join(sorted({f.side.value for f in rr.findings})) if rr.findings else "—"
             codes = ", ".join(f.code.value for f in rr.findings) if rr.findings else "—"
-            summary_msg = rr.findings[0].message if rr.findings else "All checks passed"
+            if rr.findings:
+                summary_msg = rr.findings[0].message
+            elif rr.status == "SKIPPED":
+                summary_msg = "Not checked (run cancelled before reaching this row)"
+            else:
+                summary_msg = "All checks passed"
             if len(rr.findings) > 1:
                 summary_msg += f" (+{len(rr.findings) - 1} more)"
             self._tree.insert(
@@ -735,7 +744,10 @@ class ReportsView(ctk.CTkFrame):
         ]
         remediations: list[str] = []
         if not rr.findings:
-            lines.append("All validation checks passed for this row.")
+            if rr.status == "SKIPPED":
+                lines.append("This row was skipped because the run was cancelled before reaching it.")
+            else:
+                lines.append("All validation checks passed for this row.")
         else:
             for i, f in enumerate(rr.findings, start=1):
                 lines.append(

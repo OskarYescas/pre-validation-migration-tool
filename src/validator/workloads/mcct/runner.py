@@ -36,6 +36,7 @@ from validator.workloads.msft_common import GRAPH_BATCH_LIMIT
 from validator.workloads.prefetch import (
     GoogleUserDirectory,
     MsftUserDirectory,
+    compute_prefetch_page_budget,
     prefetch_google_directory,
     prefetch_msft_users,
 )
@@ -187,6 +188,7 @@ async def run_mcct_validation(
             else:
                 passed += 1
             continue
+        rr.checked = False
         valid_rows.append(rr)
 
     if on_progress is not None:
@@ -244,20 +246,68 @@ async def run_mcct_validation(
     )
     if should_prefetch_msft or should_prefetch_google:
         pf_t0 = time.monotonic()
+        msft_budget = compute_prefetch_page_budget(len(valid_rows))
+        google_budget = compute_prefetch_page_budget(len(valid_rows))
+        msft_loaded = 0
+        google_loaded = 0
+
+        def _emit_prefetch_status() -> None:
+            if on_progress is None:
+                return
+            parts: list[str] = []
+            if should_prefetch_msft:
+                parts.append(f"MSFT {msft_loaded:,} users")
+            if should_prefetch_google:
+                parts.append(f"Google {google_loaded:,} users")
+            on_progress(
+                ValidationProgress(
+                    total=total_rows,
+                    completed=completed,
+                    passed=passed,
+                    warned=warned,
+                    failed=failed,
+                    status_message=f"Loading tenant directory ({', '.join(parts)})...",
+                )
+            )
+
+        def _on_msft_page(_page: int, count: int) -> None:
+            nonlocal msft_loaded
+            msft_loaded = count
+            _emit_prefetch_status()
+
+        def _on_google_page(_page: int, count: int) -> None:
+            nonlocal google_loaded
+            google_loaded = count
+            _emit_prefetch_status()
+
+        _emit_prefetch_status()
         prefetch_tasks = [
-            prefetch_msft_users(http, config.msft, _get_msft_headers, cancel_event=cancel_event)
+            prefetch_msft_users(
+                http,
+                config.msft,
+                _get_msft_headers,
+                cancel_event=cancel_event,
+                max_pages=msft_budget,
+                on_page=_on_msft_page,
+            )
             if should_prefetch_msft
             else asyncio.sleep(0, result=None),
             prefetch_google_directory(
-                http, config.google, _get_google_admin_headers, cancel_event=cancel_event
+                http,
+                config.google,
+                _get_google_admin_headers,
+                cancel_event=cancel_event,
+                max_pages=google_budget,
+                on_page=_on_google_page,
             )
             if should_prefetch_google
             else asyncio.sleep(0, result=None),
         ]
         msft_dir, google_dir = await asyncio.gather(*prefetch_tasks)
         _LOG.info(
-            "MCCT prefetch finished in %.2fs: msft=%s google=%s",
+            "MCCT prefetch finished in %.2fs (budget=%d pages): msft=%s google=%s",
             time.monotonic() - pf_t0,
+            google_budget,
             f"{msft_dir.user_count} users" if msft_dir is not None else "fallback/skipped",
             f"{google_dir.user_count} users" if google_dir is not None else "fallback/skipped",
         )
@@ -346,6 +396,7 @@ async def run_mcct_validation(
                         )
                     )
 
+                rr.checked = True
                 if ckpt_writer is not None:
                     ckpt_writer.record_row(rr)
 

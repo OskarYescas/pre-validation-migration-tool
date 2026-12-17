@@ -151,8 +151,12 @@ class RunnerProgressAndWorkerTests(unittest.TestCase):
 
             report = asyncio.run(_run_and_cancel())
             self.assertTrue(report.cancelled)
-            # Row 2 (u2) was skipped before reaching unlicensed check.
+            # Row 2 (u1) was checked and passed; rows 3 & 4 (u2, u3) must be SKIPPED, NEVER PASS.
+            self.assertEqual(report.rows[0].status, "PASS")
             self.assertEqual(report.rows[1].findings, [])
+            self.assertEqual(report.rows[1].status, "SKIPPED")
+            self.assertEqual(report.rows[2].status, "SKIPPED")
+            self.assertEqual(report.summary()["skipped_rows"], 2)
 
     def test_async_task_handle_progress_and_done(self) -> None:
         handle = AsyncTaskHandle()

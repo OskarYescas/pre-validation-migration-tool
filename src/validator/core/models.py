@@ -123,6 +123,7 @@ class RowResult:
     target: str
     raw_row: dict[str, str] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    checked: bool = True
 
     @property
     def status(self) -> str:
@@ -130,6 +131,8 @@ class RowResult:
             return "FAIL"
         if any(f.severity == Severity.WARNING for f in self.findings):
             return "WARN"
+        if not self.checked:
+            return "SKIPPED"
         return "PASS"
 
     def add(self, finding: Finding) -> None:
@@ -152,12 +155,14 @@ class ValidationProgress:
     current_source: str = ""
     current_target: str = ""
     cancelled: bool = False
+    status_message: str = ""
 
 
 @dataclass(slots=True)
 class ValidationReport:
     workload: Workload
     csv_path: str = ""
+    profile_name: str = ""
     started_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -195,12 +200,14 @@ class ValidationReport:
         return {
             "workload": self.workload.value,
             "csv_path": self.csv_path,
+            "profile_name": self.profile_name,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "total_rows": len(self.rows),
             "passed_rows": row_statuses.get("PASS", 0),
             "warned_rows": row_statuses.get("WARN", 0),
             "failed_rows": row_statuses.get("FAIL", 0),
+            "skipped_rows": row_statuses.get("SKIPPED", 0),
             "global_findings": len(self.global_findings),
             "error_count": self.error_count,
             "warning_count": self.warning_count,
@@ -219,6 +226,7 @@ class ValidationReport:
                     "source": r.source,
                     "target": r.target,
                     "status": r.status,
+                    "checked": r.checked,
                     "raw_row": dict(r.raw_row),
                     "findings": [f.to_dict() for f in r.findings],
                 }

@@ -118,14 +118,18 @@ class ReportExportAndGuidesTests(unittest.TestCase):
             fail_count = export_failures_csv(reloaded, fail_csv)
             # 1 global warning + 1 FAIL row finding + 1 WARN row finding = 3
             self.assertEqual(fail_count, 3)
-            with fail_csv.open(encoding="utf-8") as fh:
+            # Failures CSV includes UTF-8 BOM for Windows Excel; Clean PASS stays plain UTF-8 for DIT.
+            self.assertTrue(fail_csv.read_bytes().startswith(b"\xef\xbb\xbf"))
+            with fail_csv.open(encoding="utf-8-sig") as fh:
                 fail_rows = list(csv.DictReader(fh))
             self.assertEqual(len(fail_rows), 3)
+            self.assertIn("row_number", fail_rows[0])
             self.assertNotIn("alice@contoso.com", {r["source"] for r in fail_rows})
 
             pass_csv = out / "clean_pass.csv"
             pass_count = export_clean_pass_csv(reloaded, pass_csv)
             self.assertEqual(pass_count, 1)
+            self.assertFalse(pass_csv.read_bytes().startswith(b"\xef\xbb\xbf"))
             with pass_csv.open(encoding="utf-8") as fh:
                 pass_rows = list(csv.DictReader(fh))
             self.assertEqual(
@@ -294,6 +298,91 @@ class ReportExportAndGuidesTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(inner.returncode, 0, f"inner bash -n failed: {inner.stderr}")
+
+    def test_skipped_rows_excluded_from_exports_and_preserve_prior_fail_on_merge(self) -> None:
+        r_pass = RowResult(
+            row_number=2,
+            source="ok@contoso.com",
+            target="ok@example.com",
+            raw_row={"Source Exchange Email": "ok@contoso.com", "Target GUser": "ok@example.com"},
+        )
+        r_fail = RowResult(
+            row_number=3,
+            source="bad@contoso.com",
+            target="bad@example.com",
+            raw_row={"Source Exchange Email": "bad@contoso.com", "Target GUser": "bad@example.com"},
+        )
+        r_fail.add(
+            Finding(
+                code=IssueCode.TARGET_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="directory",
+                message="Missing",
+            )
+        )
+        r_skip = RowResult(
+            row_number=4,
+            source="later@contoso.com",
+            target="later@example.com",
+            raw_row={"Source Exchange Email": "later@contoso.com", "Target GUser": "later@example.com"},
+            checked=False,
+        )
+        report = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="wave6.csv",
+            profile_name="Majorel Wave 6",
+            checked_services=["mail"],
+            cancelled=True,
+            rows=[r_pass, r_fail, r_skip],
+        )
+        report.finish()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            _, json_path = write_reports(report, out)
+            reloaded = load_report_from_json(json_path)
+            self.assertEqual(reloaded.profile_name, "Majorel Wave 6")
+            self.assertEqual([r.status for r in reloaded.rows], ["PASS", "FAIL", "SKIPPED"])
+
+            pass_csv = out / "pass.csv"
+            self.assertEqual(export_clean_pass_csv(reloaded, pass_csv), 1)
+            fail_csv = out / "fail.csv"
+            self.assertEqual(export_failures_csv(reloaded, fail_csv), 1)
+
+        # Cancelled re-validation must NOT overwrite a prior FAIL row with SKIPPED.
+        cancelled_rerun = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="wave6.csv",
+            cancelled=True,
+            rows=[
+                RowResult(
+                    row_number=3,
+                    source="bad@contoso.com",
+                    target="bad@example.com",
+                    checked=False,
+                )
+            ],
+        )
+        cancelled_rerun.finish()
+        merged = merge_revalidation_report(report, cancelled_rerun)
+        self.assertEqual(merged.rows[1].status, "FAIL")
+        self.assertEqual(merged.profile_name, "Majorel Wave 6")
+
+    def test_offline_overview_shows_only_csv_card_not_fake_green_services(self) -> None:
+        report = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="wave6.csv",
+            checked_services=[],
+            rows=[
+                RowResult(row_number=2, source="a@contoso.com", target="a@example.com"),
+                RowResult(row_number=3, source="b@contoso.com", target="b@example.com"),
+            ],
+        )
+        report.finish()
+        overview = compute_report_overview(report)
+        self.assertEqual([c.label for c in overview.cards], ["CSV Pre-Check"])
+        self.assertIn("NOT checked yet", "\n".join(overview.takeaways))
 
 
 if __name__ == "__main__":

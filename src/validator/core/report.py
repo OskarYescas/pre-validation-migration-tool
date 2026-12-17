@@ -32,7 +32,8 @@ def write_reports(report: ValidationReport, output_dir: str | Path) -> tuple[Pat
     csv_path = out_dir / f"{stem}.csv"
     json_path = out_dir / f"{stem}.json"
 
-    with csv_path.open("w", encoding="utf-8", newline="") as f:
+    # Use UTF-8 with BOM so accented names open cleanly when double-clicked in Windows Excel.
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         for finding in report.global_findings:
@@ -52,17 +53,22 @@ def write_reports(report: ValidationReport, output_dir: str | Path) -> tuple[Pat
             )
         for row in report.rows:
             if not row.findings:
+                is_skipped = not row.checked
                 writer.writerow(
                     {
                         "row_number": row.row_number,
-                        "status": "PASS",
+                        "status": "SKIPPED" if is_skipped else "PASS",
                         "severity": "INFO",
                         "side": "",
                         "service": "",
                         "issue_code": "",
                         "source": row.source,
                         "target": row.target,
-                        "message": "All checks passed",
+                        "message": (
+                            "Not checked (run cancelled before reaching this row)"
+                            if is_skipped
+                            else "All checks passed"
+                        ),
                         "remediation": "",
                     }
                 )
@@ -97,6 +103,7 @@ def format_console_summary(report: ValidationReport) -> str:
             f"Rows:     {summary['total_rows']} total | "
             f"{summary['passed_rows']} PASS | {summary['warned_rows']} WARN | "
             f"{summary['failed_rows']} FAIL"
+            + (f" | {summary['skipped_rows']} SKIPPED" if summary.get("skipped_rows") else "")
         ),
         f"Findings: {summary['error_count']} error(s), {summary['warning_count']} warning(s)",
     ]

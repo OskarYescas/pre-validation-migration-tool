@@ -32,9 +32,11 @@ from validator.workloads.mcct.runner import run_mcct_validation
 from validator.workloads.msft_common import BatchSubrequest, execute_graph_batch
 from validator.workloads.prefetch import (
     GoogleUserDirectory,
+    compute_prefetch_page_budget,
     prefetch_google_directory,
     prefetch_msft_users,
 )
+from validator.workloads.preflight import run_preflight
 from validator.workloads.sharepoint_onedrive.runner import run_sp_od_validation
 
 
@@ -1142,6 +1144,102 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("u2%40contoso.com", queried_urls)
             self.assertIn("u3%40contoso.com", queried_urls)
             self.assertIn("u4%40contoso.com", queried_urls)
+
+    async def test_prefetch_page_budget_and_on_page_callback(self) -> None:
+        self.assertEqual(compute_prefetch_page_budget(60), 20)
+        self.assertEqual(compute_prefetch_page_budget(2234), 37)
+        self.assertEqual(compute_prefetch_page_budget(20000), 333)
+        self.assertEqual(compute_prefetch_page_budget(500000), 2000)
+
+        msft_events: list[tuple[int, int]] = []
+        google_events: list[tuple[int, int]] = []
+
+        def handler(method, url, headers, params):
+            if url == "https://graph.microsoft.com/v1.0/users":
+                return json_response(
+                    200,
+                    {
+                        "value": [{"id": "m1", "userPrincipalName": "a@c.com"}],
+                        "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?p=2",
+                    },
+                )
+            if url == "https://graph.microsoft.com/v1.0/users?p=2":
+                return json_response(
+                    200, {"value": [{"id": "m2", "userPrincipalName": "b@c.com"}]}
+                )
+            if url == "https://admin.googleapis.com/admin/directory/v1/users":
+                return json_response(200, {"users": [{"primaryEmail": "a@g.com"}]})
+            return json_response(200, {"items": []})
+
+        async def _hdr() -> dict[str, str]:
+            return {"Authorization": "Bearer tok"}
+
+        http = FakeHttpClient(handler)
+        await prefetch_msft_users(
+            http, MsftConfig(), _hdr, on_page=lambda p, c: msft_events.append((p, c))
+        )
+        await prefetch_google_directory(
+            http, GoogleConfig(), _hdr, on_page=lambda p, c: google_events.append((p, c))
+        )
+        self.assertEqual(msft_events, [(1, 1), (2, 2)])
+        self.assertEqual(google_events, [(1, 1)])
+
+    async def test_preflight_pinpoints_exact_missing_dwd_scope_and_disabled_licensing_api(
+        self,
+    ) -> None:
+        all_roles = {
+            "User.Read.All",
+            "Directory.Read.All",
+            "Mail.Read",
+            "Calendars.Read",
+            "Contacts.Read",
+            "Sites.Read.All",
+        }
+        cfg = AppConfig(
+            msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s"),
+            google=GoogleConfig(service_account_json="sa.json", super_admin_email="admin@g.com"),
+        )
+
+        # Case 1: apps.licensing missing while admin.directory.user.readonly is authorized.
+        class _PartialGoogleAuth:
+            def get_access_token(self, subject_email: str, scopes: tuple[str, ...]) -> str:
+                if "https://www.googleapis.com/auth/apps.licensing" in scopes:
+                    raise RuntimeError("access_denied: Requested client not authorized.")
+                return "tok"
+
+        def ok_handler(method, url, headers, params):
+            return json_response(200, {"id": "1"})
+
+        rep1 = await run_preflight(
+            cfg, FakeHttpClient(ok_handler), FakeMsftAuth(roles=all_roles), _PartialGoogleAuth()
+        )
+        admin_errs = [f for f in rep1.global_findings if f.service == "google_admin_sdk"]
+        self.assertEqual(len(admin_errs), 1)
+        self.assertIn("apps.licensing", admin_errs[0].message)
+        self.assertIn("NO '.readonly'", admin_errs[0].message)
+        self.assertNotIn("admin.directory.user.readonly", admin_errs[0].message)
+
+        # Case 2: All scopes authorized, but licensing.googleapis.com API is disabled in GCP.
+        def disabled_lic_handler(method, url, headers, params):
+            if "licensing.googleapis.com" in url:
+                return json_response(
+                    403,
+                    {
+                        "error": {
+                            "code": 403,
+                            "message": "Enterprise License Manager API has not been used in project 123.",
+                            "errors": [{"reason": "accessNotConfigured"}],
+                        }
+                    },
+                )
+            return json_response(200, {"id": "1"})
+
+        rep2 = await run_preflight(
+            cfg, FakeHttpClient(disabled_lic_handler), FakeMsftAuth(roles=all_roles), FakeGoogleAuth()
+        )
+        lic_errs = [f for f in rep2.global_findings if f.service == "google_licensing"]
+        self.assertEqual(len(lic_errs), 1)
+        self.assertEqual(lic_errs[0].code, IssueCode.API_NOT_ENABLED)
 
 
 if __name__ == "__main__":

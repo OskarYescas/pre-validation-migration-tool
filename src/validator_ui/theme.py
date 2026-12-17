@@ -118,8 +118,10 @@ def apply_treeview_status_tags(tree: ttk.Treeview) -> None:
     if dark:
         tree.tag_configure("FAIL", foreground="#FCA5A5", background="#2B181B")
         tree.tag_configure("WARN", foreground="#FCD34D", background="#2B2414")
+        tree.tag_configure("SKIPPED", foreground="#94A3B8", background="#1E242E")
         tree.tag_configure("PASS", foreground="#6EE7B7", background="#1E242E")
     else:
         tree.tag_configure("FAIL", foreground="#B91C1C", background="#FEF2F2")
         tree.tag_configure("WARN", foreground="#92400E", background="#FFFBEB")
+        tree.tag_configure("SKIPPED", foreground="#64748B", background="#F8FAFC")
         tree.tag_configure("PASS", foreground="#15803D", background="#FFFFFF")

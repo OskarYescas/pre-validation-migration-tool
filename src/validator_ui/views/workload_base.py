@@ -53,6 +53,8 @@ class BaseWorkloadView(ctk.CTkFrame):
         self._csv_has_blocking_error: bool = False
         self._run_started_mono: float = 0.0
         self._last_milestone_logged: int = 0
+        self._active_run_profile_name: str = ""
+        self._last_status_logged: str = ""
 
         self._build_ui()
         self.refresh_active_profile_banner()
@@ -131,9 +133,10 @@ class BaseWorkloadView(ctk.CTkFrame):
         )
         self._csv_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self._csv_entry.bind("<Return>", lambda _e: self._check_current_csv_entry())
-        ctk.CTkButton(file_row, text="Browse CSV", width=110, command=self._browse_csv).grid(
-            row=0, column=1
+        self._browse_btn = ctk.CTkButton(
+            file_row, text="Browse CSV", width=110, command=self._browse_csv
         )
+        self._browse_btn.grid(row=0, column=1)
 
         self._csv_status_lbl = ctk.CTkLabel(
             csv_card,
@@ -291,16 +294,20 @@ class BaseWorkloadView(ctk.CTkFrame):
         )
 
     def _browse_csv(self) -> None:
+        if self._task.is_running:
+            return
         path = filedialog.askopenfilename(
             title="Select Mapping CSV File",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
         )
-        if path:
+        if path and not self._task.is_running:
             self._csv_entry.delete(0, "end")
             self._csv_entry.insert(0, path)
             self._run_auto_offline_check(Path(path))
 
     def _check_current_csv_entry(self) -> None:
+        if self._task.is_running:
+            return
         csv_text = self._csv_entry.get().strip()
         if csv_text:
             self._run_auto_offline_check(Path(csv_text))
@@ -341,6 +348,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             self._run_live_btn.configure(state="disabled", text="Running...")
             self._revalidate_btn.configure(state="disabled")
             self._open_report_btn.configure(state="disabled", text="View Full Report →")
+            self._browse_btn.configure(state="disabled")
+            self._csv_entry.configure(state="disabled")
         else:
             self._run_live_btn.configure(
                 state="disabled" if self._csv_has_blocking_error else "normal",
@@ -349,6 +358,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             self._open_report_btn.configure(
                 state="normal" if self._last_report is not None else "disabled"
             )
+            self._browse_btn.configure(state="normal")
+            self._csv_entry.configure(state="normal")
         self._cancel_btn.configure(state="normal" if running else "disabled")
 
     def _run_auto_offline_check(self, csv_path: Path) -> ValidationReport:
@@ -434,7 +445,7 @@ class BaseWorkloadView(ctk.CTkFrame):
             if gf.remediation:
                 self._append_log(f"  Fix: {gf.remediation}")
 
-        bad_rows = [r for r in report.rows if r.status != "PASS"]
+        bad_rows = [r for r in report.rows if r.status in {"FAIL", "WARN"}]
         for rr in bad_rows[:25]:
             codes = ", ".join(f.code.value for f in rr.findings)
             self._append_log(f"Row {rr.row_number} [{rr.status}] {rr.source} → {rr.target} ({codes})")
@@ -483,6 +494,8 @@ class BaseWorkloadView(ctk.CTkFrame):
         self._clear_log()
         self._run_started_mono = time.monotonic()
         self._last_milestone_logged = 0
+        self._last_status_logged = ""
+        self._active_run_profile_name = profile.name
         ts = datetime.now().strftime("%H:%M:%S")
         mode_note = (
             f"Re-validating {len(only_rows)} failed/warned row(s)"
@@ -573,6 +586,12 @@ class BaseWorkloadView(ctk.CTkFrame):
                 self._progress_lbl.configure(
                     text=f"Cancelled at {p.completed:,}/{p.total:,} rows ({pct}%)."
                 )
+            elif p.status_message:
+                self._progress_lbl.configure(text=p.status_message)
+                if not self._last_status_logged:
+                    self._last_status_logged = p.status_message
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    self._append_log(f"[{ts}] {p.status_message}")
             else:
                 cur = f" — {p.current_source}" if (p.current_source and p.total <= 50) else ""
                 self._progress_lbl.configure(
@@ -596,6 +615,8 @@ class BaseWorkloadView(ctk.CTkFrame):
             self.after(80, self._poll_worker)
 
     def _apply_finished_report(self, report: ValidationReport) -> None:
+        if self._active_run_profile_name and not report.profile_name:
+            report.profile_name = self._active_run_profile_name
         self._last_report = report
         autosaved_path: Path | None = None
         if report.checked_services:
@@ -622,10 +643,11 @@ class BaseWorkloadView(ctk.CTkFrame):
         status_prefix = (
             f"Cancelled at {ts} (partial)" if report.cancelled else f"Completed at {ts}{dur_str}"
         )
+        skipped_str = f", {summary['skipped_rows']:,} SKIPPED" if summary.get("skipped_rows") else ""
         self._progress_lbl.configure(
             text=(
                 f"{status_prefix}: {summary['passed_rows']:,} PASS, "
-                f"{summary['warned_rows']:,} WARN, {summary['failed_rows']:,} FAIL "
+                f"{summary['warned_rows']:,} WARN, {summary['failed_rows']:,} FAIL{skipped_str} "
                 f"({summary['error_count']:,} error(s), {summary['warning_count']:,} warning(s)) "
                 "— click 'View Full Report →' to inspect & export."
             )
@@ -634,7 +656,7 @@ class BaseWorkloadView(ctk.CTkFrame):
             for gf in report.global_findings:
                 self._append_log(f"[GLOBAL {gf.severity.value}] {gf.code.value}: {gf.message}")
 
-        bad_rows = [r for r in report.rows if r.status != "PASS"]
+        bad_rows = [r for r in report.rows if r.status in {"FAIL", "WARN"}]
         if bad_rows:
             self._append_log("")
             self._append_log(f"Findings ({len(bad_rows)} row(s) with issues):")

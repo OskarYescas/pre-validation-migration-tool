@@ -22,6 +22,23 @@ from validator.core.config import AppConfig
 from validator.core.models import Finding, IssueCode, Severity, Side, ValidationReport, Workload
 
 
+async def _find_rejected_dwd_scopes(
+    google_auth: GoogleTokenProvider,
+    admin_email: str,
+    scopes: tuple[str, ...],
+) -> list[str]:
+    """Probes each scope individually to pinpoint the exact missing/unauthorized DWD scope(s)."""
+    if len(scopes) <= 1:
+        return list(scopes)
+    rejected: list[str] = []
+    for scope in scopes:
+        try:
+            await asyncio.to_thread(google_auth.get_access_token, admin_email, (scope,))
+        except Exception:  # noqa: BLE001
+            rejected.append(scope)
+    return rejected or list(scopes)
+
+
 async def run_preflight(
     config: AppConfig,
     http: HttpClient,
@@ -144,17 +161,49 @@ async def run_preflight(
                     message=f"Admin SDK probe returned HTTP {resp.status}: {resp.body[:300]}",
                 )
             )
+        else:
+            # Verify Enterprise License Manager API is enabled in GCP (200 or 404 both prove it's enabled).
+            lic_resp = await http.request(
+                "GET",
+                f"https://licensing.googleapis.com/apps/licensing/v1/product/101034/sku/1010340001/user/{quote(admin_email, safe='')}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            lic_lower = lic_resp.body.lower()
+            if lic_resp.status == 403 and (
+                "accessnotconfigured" in lic_lower or "has not been used in project" in lic_lower
+            ):
+                report.global_findings.append(
+                    Finding(
+                        code=IssueCode.API_NOT_ENABLED,
+                        severity=Severity.ERROR,
+                        side=Side.CONNECTION,
+                        service="google_licensing",
+                        message="Google Enterprise License Manager API (licensing.googleapis.com) is not enabled in the GCP project.",
+                        remediation="Enable licensing.googleapis.com in Google Cloud Console for the service account project.",
+                    )
+                )
     except Exception as exc:  # noqa: BLE001
+        rejected = await _find_rejected_dwd_scopes(google_auth, admin_email, ADMIN_SCOPES)
+        scope_note = ", ".join(rejected)
+        hint = (
+            " (note: apps.licensing has NO '.readonly' suffix)"
+            if any("apps.licensing" in s for s in rejected)
+            else ""
+        )
         report.global_findings.append(
             Finding(
                 code=IssueCode.DWD_NOT_PROPAGATED,
                 severity=Severity.ERROR,
                 side=Side.CONNECTION,
                 service="google_admin_sdk",
-                message=f"Google Admin DWD token exchange failed: {exc}",
+                message=(
+                    f"Google Admin DWD token exchange failed for scope(s): {scope_note}{hint}. "
+                    f"Detail: {exc}"
+                ),
                 remediation=(
-                    "Verify Service Account JSON, super_admin_email, and DWD scopes in "
-                    "Google Admin Console (allow up to 24h for DWD propagation)."
+                    f"In Google Admin Console -> Security -> Access and data control -> "
+                    f"API controls -> Manage Domain Wide Delegation, authorize: {scope_note}. "
+                    "Also confirm the Service Account JSON, numeric Client ID, and Super Admin email match this tenant."
                 ),
             )
         )
@@ -167,14 +216,16 @@ async def run_preflight(
         try:
             await asyncio.to_thread(google_auth.get_access_token, admin_email, scopes)
         except Exception as exc:  # noqa: BLE001
+            rejected = await _find_rejected_dwd_scopes(google_auth, admin_email, scopes)
+            scope_note = ", ".join(rejected)
             report.global_findings.append(
                 Finding(
                     code=IssueCode.DWD_NOT_PROPAGATED,
                     severity=Severity.ERROR,
                     side=Side.CONNECTION,
                     service=label,
-                    message=f"DWD token exchange failed for {label} scopes: {exc}",
-                    remediation=f"Authorize scopes in Admin Console DWD: {', '.join(scopes)}",
+                    message=f"DWD token exchange failed for {label} scope(s): {scope_note}. Detail: {exc}",
+                    remediation=f"Authorize scope(s) in Admin Console DWD: {scope_note}",
                 )
             )
 

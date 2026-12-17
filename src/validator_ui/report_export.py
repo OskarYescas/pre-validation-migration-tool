@@ -65,6 +65,7 @@ def load_report_from_json(path: str | Path) -> ValidationReport:
     report = ValidationReport(
         workload=workload,
         csv_path=str(summary.get("csv_path", "")),
+        profile_name=str(summary.get("profile_name", "")),
         started_at=str(summary.get("started_at", "")),
         finished_at=str(summary.get("finished_at", "")),
         cancelled=bool(summary.get("cancelled", False)),
@@ -84,6 +85,7 @@ def load_report_from_json(path: str | Path) -> ValidationReport:
             raw_row={
                 str(k): str(v) for k, v in (row_data.get("raw_row") or {}).items()
             },
+            checked=bool(row_data.get("checked", True)),
         )
         for fd in row_data.get("findings") or []:
             if isinstance(fd, dict):
@@ -169,7 +171,19 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
         return ReportOverview(cards=[], takeaways=takeaways)
 
     # Determine which workload services to display as cards.
-    if report.checked_services:
+    # For offline CSV pre-checks (checked_services empty and no live findings), do NOT display
+    # fake green 100% Ready cards for Mail/Calendar/Contacts/Tasks/Drive.
+    has_live_findings = any(
+        f.side in {Side.SOURCE_MSFT, Side.TARGET_GWS} for r in rows for f in r.findings
+    )
+    is_offline_only = (
+        not report.checked_services
+        and not has_live_findings
+        and report.workload in {Workload.MCCT, Workload.SP_OD}
+    )
+    if is_offline_only:
+        services: list[str] = []
+    elif report.checked_services:
         services = [s.lower() for s in report.checked_services]
     elif report.workload == Workload.MCCT:
         services = ["mail", "calendar", "contacts", "tasks"]
@@ -183,11 +197,14 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
     else:
         services = []
 
+    skipped_count = sum(1 for r in rows if r.status == "SKIPPED")
     cards: list[ServiceBreakdown] = []
 
     # 1. Accounts & CSV readiness card (identity, licensing, CSV syntax).
     acc_pass = acc_warn = acc_fail = 0
     for row in rows:
+        if row.status == "SKIPPED":
+            continue
         acc_findings = [f for f in row.findings if _is_account_finding(f)]
         if any(f.severity == Severity.ERROR for f in acc_findings):
             acc_fail += 1
@@ -198,11 +215,12 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
     cards.append(
         ServiceBreakdown(
             key="accounts",
-            label=SERVICE_LABELS["accounts"],
+            label="CSV Pre-Check" if is_offline_only else SERVICE_LABELS["accounts"],
             total=total_rows,
             passed=acc_pass,
             warned=acc_warn,
             failed=acc_fail,
+            blocked=0,
         )
     )
 
@@ -232,6 +250,8 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
 
         s_pass = s_warn = s_fail = s_blocked = 0
         for row in svc_rows:
+            if row.status == "SKIPPED":
+                continue
             svc_findings = [f for f in row.findings if f.service.lower() == svc]
             if any(f.severity == Severity.ERROR for f in svc_findings):
                 s_fail += 1
@@ -264,9 +284,13 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
         if c.failed > 0 or c.blocked > 0
     ]
 
-    if not failing_areas and not warn_areas:
+    if not failing_areas and not warn_areas and skipped_count == 0:
         takeaways.append(
             f"All {total_rows} row(s) are 100% ready across {', '.join(ready_areas)}."
+        )
+    elif not failing_areas and not warn_areas and skipped_count > 0:
+        takeaways.append(
+            f"{total_rows - skipped_count:,} of {total_rows:,} checked row(s) passed before cancellation."
         )
     else:
         if ready_areas:
@@ -290,8 +314,22 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
             )
             takeaways.append(f"Top blockers: {top_issues}.")
 
-    if report.cancelled:
-        takeaways.append("Note: Run was cancelled early — results reflect rows completed before cancellation.")
+    if is_offline_only:
+        takeaways.insert(
+            0,
+            "Offline CSV pre-check only — live Microsoft 365 and Google Workspace services were NOT checked yet.",
+        )
+
+    if report.cancelled or skipped_count > 0:
+        if skipped_count > 0:
+            takeaways.append(
+                f"Note: {skipped_count:,} row(s) were SKIPPED because the run was cancelled early — "
+                "they are excluded from PASS counts and Clean PASS CSV exports."
+            )
+        else:
+            takeaways.append(
+                "Note: Run was cancelled early — results reflect rows completed before cancellation."
+            )
 
     return ReportOverview(cards=cards, takeaways=takeaways)
 
@@ -350,7 +388,8 @@ def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
     target = Path(dest_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     count = 0
-    with target.open("w", encoding="utf-8", newline="") as fh:
+    # Use UTF-8 with BOM so accented names open cleanly when double-clicked in Windows Excel.
+    with target.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         writer.writeheader()
         for finding in report.global_findings:
@@ -371,7 +410,7 @@ def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
                 )
                 count += 1
         for row in report.rows:
-            if row.status == "PASS":
+            if row.status in {"PASS", "SKIPPED"}:
                 continue
             for finding in row.findings:
                 writer.writerow(
@@ -407,6 +446,7 @@ def export_clean_pass_csv(report: ValidationReport, dest_path: str | Path) -> in
     if not headers:
         headers = ["Source", "Target"]
 
+    # Keep Clean PASS CSV as plain UTF-8 (no BOM) for direct GWM/DIT upload compatibility.
     with target.open("w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=headers)
         writer.writeheader()
@@ -428,8 +468,9 @@ def merge_revalidation_report(
     seen_rows: set[int] = set()
 
     for old_row in previous.rows:
-        if old_row.row_number in updated_by_row:
-            merged_rows.append(updated_by_row[old_row.row_number])
+        updated = updated_by_row.get(old_row.row_number)
+        if updated is not None and updated.status != "SKIPPED":
+            merged_rows.append(updated)
         else:
             merged_rows.append(old_row)
         seen_rows.add(old_row.row_number)
@@ -441,6 +482,7 @@ def merge_revalidation_report(
     merged = ValidationReport(
         workload=previous.workload,
         csv_path=previous.csv_path or rerun.csv_path,
+        profile_name=rerun.profile_name or previous.profile_name,
         started_at=rerun.started_at,
         finished_at=rerun.finished_at,
         rows=merged_rows,
