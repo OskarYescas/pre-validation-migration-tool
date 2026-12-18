@@ -270,14 +270,17 @@ async def prefetch_google_directory(
                 ),
             )
         )
-    for pid in config.required_workspace_product_ids:
+    for entry in config.required_workspace_product_ids:
+        base_pid = entry.split(":", 1)[0].strip()
+        if not base_pid:
+            continue
         license_tasks.append(
             (
-                pid,
+                entry,
                 _fetch_google_license_assignments(
                     http,
                     get_admin_headers,
-                    pid,
+                    base_pid,
                     customer,
                     cancel_event=cancel_event,
                     max_pages=max_pages,
@@ -293,6 +296,11 @@ async def prefetch_google_directory(
             if pid == ARCHIVED_USER_PRODUCT_ID:
                 directory.au_sku_by_email = mapping
                 directory.au_prefetched = True
+            elif ":" in pid:
+                expected_sku = pid.split(":", 1)[1].strip()
+                directory.licensed_emails_by_product[pid] = {
+                    uid for uid, sku in mapping.items() if sku == expected_sku
+                }
             else:
                 directory.licensed_emails_by_product[pid] = set(mapping.keys())
 

@@ -248,9 +248,11 @@ class SpOdValidatorTests(unittest.TestCase):
                 if "admin.googleapis.com" in url:
                     return json_response(200, {"suspended": False, "archived": False})
                 if "licensing.googleapis.com" in url:
-                    if "/product/101034/users/" in url:
+                    if "/product/101034/sku/1010340001/user/" in url:
                         return json_response(200, {"skuId": "1010340001"})
-                    if "/product/Google-Apps/users/" in url:
+                    if "/product/101034/sku/1010340002/user/" in url:
+                        return json_response(404, {})
+                    if "/product/Google-Apps/sku/1010020020/user/" in url:
                         return json_response(404, {})
                 if "drive/v3/drives/0ABcDeFgHiJkLmNoP" in url:
                     return json_response(
@@ -283,7 +285,7 @@ class SpOdValidatorTests(unittest.TestCase):
                 google=GoogleConfig(
                     service_account_json="sa.json",
                     super_admin_email="admin@example.com",
-                    required_workspace_product_ids=("Google-Apps",),
+                    required_workspace_product_ids=("Google-Apps:1010020020",),
                 ),
             )
             report = asyncio.run(

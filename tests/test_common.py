@@ -122,17 +122,22 @@ class SharedHelpersTests(unittest.TestCase):
         )
 
     def test_check_google_user_licenses_au_and_required_product(self) -> None:
+        seen_urls: list[str] = []
+
         def handler(method, url, headers, params):
-            if "/product/101034/users/" in url:
+            seen_urls.append(url)
+            if "/product/101034/sku/1010340002/user/" in url:
                 return json_response(200, {"skuId": "1010340002"})
-            if "/product/Google-Apps/users/" in url:
+            if "/product/101034/sku/1010340001/user/" in url:
+                return json_response(404, {})
+            if "/product/Google-Apps/sku/1010020020/user/" in url:
                 return json_response(404, {})
             return json_response(200, {})
 
         cfg = GoogleConfig(
             service_account_json="sa.json",
             super_admin_email="admin@example.com",
-            required_workspace_product_ids=("Google-Apps",),
+            required_workspace_product_ids=("Google-Apps:1010020020",),
         )
         findings = asyncio.run(
             check_google_user_licenses(
@@ -145,6 +150,29 @@ class SharedHelpersTests(unittest.TestCase):
         codes = {f.code for f in findings}
         self.assertIn(IssueCode.TARGET_USER_ARCHIVED, codes)
         self.assertIn(IssueCode.UNLICENSED_TARGET, codes)
+        self.assertTrue(
+            any("/product/101034/sku/1010340002/user/user%40example.com" in u for u in seen_urls)
+        )
+        self.assertFalse(any("/product/101034/users/" in u for u in seen_urls))
+
+        # Bare productId without :skuId warns instead of hitting a nonexistent endpoint.
+        bare_cfg = GoogleConfig(
+            service_account_json="sa.json",
+            super_admin_email="admin@example.com",
+            archived_user_sku_ids=(),
+            required_workspace_product_ids=("Google-Apps",),
+        )
+        bare_findings = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(handler),
+                bare_cfg,
+                {"Authorization": "Bearer admin-token"},
+                "user@example.com",
+            )
+        )
+        self.assertEqual(len(bare_findings), 1)
+        self.assertEqual(bare_findings[0].severity, Severity.WARNING)
+        self.assertIn("productId:skuId", bare_findings[0].message)
 
     def test_check_google_user_licenses_warns_on_api_error(self) -> None:
         def handler(method, url, headers, params):
