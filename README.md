@@ -276,24 +276,30 @@ Row status is determined strictly by the highest-severity finding recorded on th
 | **`FAIL`** | One or more `ERROR` findings that will block or degrade migration. | No | Route to the responsible administrator by `side`, remediate, and run **Re-validate Failed/Warned**. |
 | **`SKIPPED`** | Row was not evaluated because the run was cancelled prior to completion. | No | Re-run validation; skipped rows are never counted as `PASS`. |
 
-> **Multi-finding rows & counts:** A single row can emit multiple findings of different severities (for example, one `ERROR` and one `WARNING`). In that case, the row is counted under **`FAIL`** while the aggregate findings counter tallies all errors and warnings independently. Likewise, exported CSV reports write one record per finding referencing the same `row_number`, so the exported file may contain more lines than the input CSV.
+> **Multi-finding rows & counts:** A single user or site row can emit multiple findings of different severities (for example, one `ERROR` and one `WARNING`). In that case, the row is counted under **`FAIL`** while the aggregate findings counter tallies all errors and warnings independently. Both **Export Full** CSV and **Export Failures CSV** consolidate all findings into **one sorted row per user/site** (`error_count`, `warning_count`, `msft_issues`, `gws_issues`, `details`, `recommended_action`), while the companion `.json` export retains the full structured per-finding array for automated tooling and UI reload.
 
-### Report Ownership (`side`), Overview Cards & Exports
+### Report Ownership (`owner` / `side`), CSV Schema & Exports
 
-Exported CSV reports include `row_number`, `status`, `severity`, `side`, `service`, `issue_code`, `source`, `target`, `message`, and `remediation`. For large waves, filter or pivot by **`side`** → **`issue_code`** to route remediation cleanly:
+Both **Export Full** CSV and **Export Failures CSV** emit a standardized **1-row-per-user** schema, automatically sorted by `status` (`FAIL` → `WARN` → `SKIPPED` → `PASS`) → `owner` → `primary_issue` → `row_number`:
 
-| `side` | Remediation Scope | Typical Root Causes |
+`row_number`, `status`, `owner`, `primary_issue`, `error_count`, `warning_count`, `source`, `target`, `suggested_source`, `msft_issues`, `gws_issues`, `details`, `recommended_action`
+
+- **`suggested_source`** is populated automatically with the user's Primary SMTP address whenever `ALIAS_NOT_PRIMARY_SMTP` is detected.
+- **`msft_issues` / `gws_issues`** list each side's issue codes independently (tagging warnings with `(WARN)`) so teams can filter by owner without splitting rows.
+
+| `owner` / `side` | Remediation Scope | Typical Root Causes |
 | :--- | :--- | :--- |
 | **`CSV`** | Migration Operations / Input Data | File encoding/format, mismatched headers, malformed addresses/URLs, duplicates, overlapping SharePoint paths. |
 | **`CONNECTION`** | App Registration & GCP / DWD Setup | Invalid credentials, missing Entra ID Graph roles/admin consent, unauthorized DWD scopes, disabled GCP APIs. |
 | **`SOURCE_MSFT`** | Microsoft 365 Administration | Missing/disabled/unlicensed users, secondary aliases, inactive mailboxes, unprovisioned OneDrive, missing sites/libraries/folders. |
 | **`TARGET_GWS`** | Google Workspace Administration | Unprovisioned, suspended, archived, or unlicensed accounts; OU-disabled services; missing Shared Drives or insufficient roles. |
+| **`BOTH (MSFT + GWS)`** | Microsoft 365 + Google Workspace | Row has findings on both the source and destination tenants. |
 
-- **Overview Dashboard Cards (`Failed` vs. `Blocked`):** Per-data-type cards (`Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`) distinguish between **Failed** (the service-specific probe returned an error) and **Blocked** (an upstream CSV or account-level error such as `TARGET_USER_NOT_FOUND`, `TARGET_USER_SUSPENDED`, `TARGET_USER_ARCHIVED`, `SOURCE_USER_NOT_FOUND`, or `SOURCE_ACCESS_DENIED` prevented service probing).
+- **Overview Dashboard Cards (`Failed` vs. `Blocked`):** Per-data-type cards (`Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`) distinguish between **Failed** (the service-specific probe returned an error) and **Blocked** (an upstream CSV or account-level error such as `TARGET_USER_NOT_FOUND`, `TARGET_USER_SUSPENDED`, `TARGET_USER_ARCHIVED`, `SOURCE_USER_NOT_FOUND`, or `SOURCE_ACCESS_DENIED` prevented service probing). Clicking any card filters the table to both its direct failures and its blocked rows.
 - **Sliced Exports & Targeted Re-Runs:**
   - **Export Clean PASS CSV** — Verified `PASS` rows only, preserving original input headers in plain UTF-8 (no BOM) for direct migration tool upload.
-  - **Export Failures/Warnings CSV** — Actionable `FAIL` and `WARN` findings only (UTF-8 with BOM for clean Excel rendering).
-  - **Export Full Report (CSV / JSON)** — Complete run audit trail including `PASS` and `SKIPPED` rows.
+  - **Export Failures CSV** — Actionable `FAIL` and `WARN` rows only, consolidated to 1 sorted row per user/site (UTF-8 with BOM for clean Excel rendering).
+  - **Export Full (CSV + JSON)** — Complete run output: 1-row-per-user sorted CSV (including `PASS` and `SKIPPED` rows) plus the full per-finding `.json` archive.
   - **Re-validate Failed/Warned** — Re-checks only non-passing rows and merges newly passing rows into the active report.
 
 ---

@@ -18,7 +18,12 @@ from validator.core.models import (
     ValidationReport,
     Workload,
 )
-from validator.core.report import CSV_COLUMNS
+from validator.core.report import (
+    CSV_COLUMNS,
+    format_global_finding_csv_row,
+    format_row_result_csv_row,
+    sort_rows_for_export,
+)
 
 
 def _finding_from_dict(data: dict[str, Any]) -> Finding:
@@ -160,10 +165,6 @@ def _row_in_sp_od_scope(row: RowResult, svc: str) -> bool:
         or "://" not in row.source
     )
     return is_onedrive if svc == "onedrive" else not is_onedrive
-
-
-def _clean_csv_text(text: str) -> str:
-    return " ".join(text.split()) if text else ""
 
 
 def compute_report_overview(report: ValidationReport) -> ReportOverview:
@@ -392,7 +393,7 @@ def filter_report_rows(
 
 
 def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
-    """Exports only FAIL and WARN findings (plus global issues) for IT remediation."""
+    """Exports FAIL and WARN rows (1 sorted row per user/site, plus global issues) for remediation."""
     target = Path(dest_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -400,42 +401,21 @@ def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
     with target.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         writer.writeheader()
-        for finding in report.global_findings:
-            if finding.severity in {Severity.ERROR, Severity.WARNING}:
-                writer.writerow(
-                    {
-                        "row_number": finding.row_number or "",
-                        "status": "FAIL" if finding.severity == Severity.ERROR else "WARN",
-                        "severity": finding.severity.value,
-                        "side": finding.side.value,
-                        "service": finding.service,
-                        "issue_code": finding.code.value,
-                        "source": finding.source,
-                        "target": finding.target,
-                        "message": _clean_csv_text(finding.message),
-                        "remediation": _clean_csv_text(finding.remediation),
-                    }
-                )
-                count += 1
-        for row in report.rows:
-            if row.status in {"PASS", "SKIPPED"}:
-                continue
-            for finding in row.findings:
-                writer.writerow(
-                    {
-                        "row_number": row.row_number,
-                        "status": row.status,
-                        "severity": finding.severity.value,
-                        "side": finding.side.value,
-                        "service": finding.service,
-                        "issue_code": finding.code.value,
-                        "source": row.source,
-                        "target": row.target,
-                        "message": _clean_csv_text(finding.message),
-                        "remediation": _clean_csv_text(finding.remediation),
-                    }
-                )
-                count += 1
+        global_actionable = [
+            f
+            for f in report.global_findings
+            if f.severity in {Severity.ERROR, Severity.WARNING}
+        ]
+        global_actionable.sort(key=lambda f: 0 if f.severity == Severity.ERROR else 1)
+        for finding in global_actionable:
+            writer.writerow(format_global_finding_csv_row(finding))
+            count += 1
+        actionable_rows = [
+            row for row in report.rows if row.status not in {"PASS", "SKIPPED"}
+        ]
+        for row in sort_rows_for_export(actionable_rows):
+            writer.writerow(format_row_result_csv_row(row))
+            count += 1
     return count
 
 

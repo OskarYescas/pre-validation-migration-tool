@@ -826,7 +826,7 @@ class ReportsView(ctk.CTkFrame):
         count = export_failures_csv(self._report, dest)
         messagebox.showinfo(
             "Failures CSV Exported",
-            f"Exported {count} FAIL/WARN finding row(s) to:\n{dest}",
+            f"Exported {count} FAIL/WARN row(s) (1 row per user, sorted by owner & issue) to:\n{dest}",
         )
 
     def _export_clean_pass(self) -> None:

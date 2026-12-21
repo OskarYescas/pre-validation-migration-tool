@@ -465,9 +465,161 @@ class ReportExportAndGuidesTests(unittest.TestCase):
                 with path.open(encoding="utf-8-sig") as fh:
                     rows_out = list(csv.DictReader(fh))
                 row4 = next(r for r in rows_out if r["row_number"] == "4")
-                self.assertNotIn("\n", row4["message"])
-                self.assertNotIn("\n", row4["remediation"])
-                self.assertIn("full API error detail preserved", row4["message"])
+                self.assertNotIn("\n", row4["details"])
+                self.assertNotIn("\n", row4["recommended_action"])
+                self.assertIn("full API error detail preserved", row4["details"])
+                self.assertEqual(row4["owner"], "TARGET_GWS")
+                self.assertEqual(row4["primary_issue"], "TARGET_USER_NOT_FOUND")
+                self.assertEqual(row4["gws_issues"], "TARGET_USER_NOT_FOUND")
+
+    def test_standardized_sorted_one_row_per_user_csv_exports(self) -> None:
+        # 6 rows covering all key scenarios: PASS, WARN-only, multi-finding FAIL, alias FAIL,
+        # BOTH (MSFT + GWS) FAIL, and TARGET_GWS-only FAIL.
+        r_pass = RowResult(row_number=2, source="ok@contoso.com", target="ok@example.com")
+        r_both = RowResult(row_number=3, source="sam@contoso.com", target="sam@example.com")
+        r_both.add(
+            Finding(
+                code=IssueCode.SOURCE_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="directory",
+                message="Source missing",
+                remediation="Verify M365 user.",
+            )
+        )
+        r_both.add(
+            Finding(
+                code=IssueCode.TARGET_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="directory",
+                message="Target missing",
+                remediation="Provision GWS user.",
+            )
+        )
+        r_alias = RowResult(row_number=38, source="morris.14@contoso.com", target="jamie@example.com")
+        r_alias.add(
+            Finding(
+                code=IssueCode.ALIAS_NOT_PRIMARY_SMTP,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="exchange",
+                message="Alias used.",
+                remediation="Replace with Jamie.Morris@contoso.com.",
+                details={"primary_smtp": "Jamie.Morris@contoso.com"},
+            )
+        )
+        r_warn = RowResult(row_number=42, source="bell.691@contoso.com", target="nicole@example.com")
+        r_warn.add(
+            Finding(
+                code=IssueCode.SOURCE_USER_DISABLED,
+                severity=Severity.WARNING,
+                side=Side.SOURCE_MSFT,
+                service="directory",
+                message="Account disabled.",
+                remediation="Confirm disabled account scope.",
+            )
+        )
+        r_multi = RowResult(row_number=51, source="taylor.620@contoso.com", target="taylor@example.com")
+        # Intentionally add WARNING before ERRORs to prove ERRORs still take precedence.
+        r_multi.add(
+            Finding(
+                code=IssueCode.SOURCE_USER_DISABLED,
+                severity=Severity.WARNING,
+                side=Side.SOURCE_MSFT,
+                service="directory",
+                message="Account disabled.",
+                remediation="Confirm disabled account scope.",
+            )
+        )
+        r_multi.add(
+            Finding(
+                code=IssueCode.UNLICENSED_SOURCE,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="exchange",
+                message="No M365 license.",
+                remediation="Assign Exchange license.",
+            )
+        )
+        r_multi.add(
+            Finding(
+                code=IssueCode.MAILBOX_NOT_ENABLED,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="mail",
+                message="Mailbox not enabled.",
+                remediation="Verify Exchange Online mailbox.",
+            )
+        )
+        r_gws = RowResult(row_number=388, source="alex@contoso.com", target="alex@example.com")
+        r_gws.add(
+            Finding(
+                code=IssueCode.TARGET_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="directory",
+                message="Target missing",
+                remediation="Provision GWS user.",
+            )
+        )
+        report = ValidationReport(
+            workload=Workload.MCCT,
+            csv_path="wave6.csv",
+            checked_services=["mail"],
+            rows=[r_pass, r_both, r_alias, r_warn, r_multi, r_gws],
+        )
+        report.finish()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            full_csv, json_path = write_reports(report, out)
+            reloaded = load_report_from_json(json_path)
+            fail_csv = out / "failures.csv"
+            fail_count = export_failures_csv(reloaded, fail_csv)
+
+            # Exactly 5 actionable rows (1 row per user, NOT 9 finding lines!).
+            self.assertEqual(fail_count, 5)
+            with fail_csv.open(encoding="utf-8-sig") as fh:
+                fail_rows = list(csv.DictReader(fh))
+            with full_csv.open(encoding="utf-8-sig") as fh:
+                full_rows = list(csv.DictReader(fh))
+
+            # Deterministic sort: FAIL (TARGET_GWS -> BOTH -> SOURCE_MSFT by primary_issue) -> WARN -> PASS.
+            self.assertEqual([r["row_number"] for r in fail_rows], ["388", "3", "38", "51", "42"])
+            self.assertEqual([r["row_number"] for r in full_rows], ["388", "3", "38", "51", "42", "2"])
+
+            # Verify multi-finding Row 51 collapsed cleanly into 1 row with ERRORs before WARNING.
+            row51 = next(r for r in fail_rows if r["row_number"] == "51")
+            self.assertEqual(row51["status"], "FAIL")
+            self.assertEqual(row51["owner"], "SOURCE_MSFT")
+            self.assertEqual(row51["primary_issue"], "UNLICENSED_SOURCE")
+            self.assertEqual(row51["error_count"], "2")
+            self.assertEqual(row51["warning_count"], "1")
+            self.assertEqual(
+                row51["msft_issues"],
+                "UNLICENSED_SOURCE; MAILBOX_NOT_ENABLED; SOURCE_USER_DISABLED (WARN)",
+            )
+            self.assertEqual(row51["gws_issues"], "")
+            self.assertIn("[ERROR][MSFT/exchange]", row51["details"])
+            self.assertIn("[WARN][MSFT/directory]", row51["details"])
+
+            # Verify BOTH (MSFT + GWS) Row 3 and alias suggested_source on Row 38 (survives JSON reload!).
+            row3 = next(r for r in fail_rows if r["row_number"] == "3")
+            self.assertEqual(row3["owner"], "BOTH (MSFT + GWS)")
+            self.assertEqual(row3["msft_issues"], "SOURCE_USER_NOT_FOUND")
+            self.assertEqual(row3["gws_issues"], "TARGET_USER_NOT_FOUND")
+
+            row38 = next(r for r in fail_rows if r["row_number"] == "38")
+            self.assertEqual(row38["suggested_source"], "Jamie.Morris@contoso.com")
+
+            # Verify PASS Row 2 in full CSV has clean empty issue columns.
+            row2 = full_rows[-1]
+            self.assertEqual(row2["status"], "PASS")
+            self.assertEqual(row2["owner"], "")
+            self.assertEqual(row2["error_count"], "0")
+            self.assertEqual(row2["warning_count"], "0")
+            self.assertEqual(row2["details"], "All checks passed")
 
 
 if __name__ == "__main__":
