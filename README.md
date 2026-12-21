@@ -15,7 +15,7 @@ Validate source Microsoft 365 environments (**Exchange Online MCCT** and **Share
 - **Automatic Offline CSV Pre-Checks** — Selecting a CSV immediately checks UTF-8 plain text (rejects renamed `.xlsx` binaries), RFC-4180 syntax, headers, blank cells, email syntax, duplicate sources, `0A...` Shared Drive IDs, and SharePoint URL/folder hierarchy overlaps — before making a single live API call.
 - **One Clean CSV Template per Workload** — Standardized 2-column MCCT template and 5-column SharePoint/OneDrive template (matching Google Workspace's Data Import Tool format) with one-click export.
 - **Built for High Scale** — Bulk directory & license prefetch, Microsoft Graph `$batch` (20 probes per HTTP POST), **Smart OU** probing, native async RS256 Google DWD token signing, in-run SharePoint/OneDrive target deduplication, `O(N · depth)` URL conflict checking, auto-refreshing OAuth tokens for >1-hour runs, and a paginated 500-row/page Reports UI.
-- **Actionable Reports Overview Dashboard** — Clickable per-data-type readiness cards (`Accounts & CSV`, `Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`), plain-English **Key Takeaways**, remediation detail inspector, `.json` report reload, **Re-validate Failed/Warned Rows**, and sliced exports (**Full CSV/JSON**, **Failures-Only CSV**, **Clean PASS-Only CSV**).
+- **Actionable Reports Overview Dashboard** — Clickable per-data-type readiness cards (`Accounts & CSV`, `Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`), concise **Key Takeaways**, remediation detail inspector, `.json` report reload, **Re-validate Failed/Warned Rows**, and sliced exports (**Full CSV/JSON**, **Failures-Only CSV**, **Clean PASS-Only CSV**).
 - **Troubleshooting Logs & Support Bundle** — Automatically writes secret-redacted rotating logs to `logs/validator.log`, auto-saves live report backups to `reports/`, and includes a one-click **Export Support Bundle (`.zip`)** button in the bottom-left sidebar (with optional report inclusion — zero keys, tokens, or secrets are ever exported).
 
 ---
@@ -261,28 +261,121 @@ msft-gws-validate sp-od --config config/settings.yaml --csv my_sites.csv --deep-
 
 ---
 
-## Reading Reports & Common Issue Codes
+## Validation Report Reference: Statuses & Error Codes
 
-Each row receives a status:
-- **`PASS`** — Ready for migration (no errors or warnings).
-- **`WARN`** — Likely migratable, review before launch (e.g., disabled source account, transient `429` throttle).
-- **`SKIPPED`** — Not checked because the run was cancelled before reaching this row (excluded from **Clean PASS CSV**).
-- **`FAIL`** — Fix before migration (blocking issue on CSV, Microsoft 365 source, or Google Workspace target).
+Each input CSV row is evaluated across CSV syntax, source Microsoft 365 state, and target Google Workspace state, producing a single **row status** along with zero or more structured **findings** (`severity`, `side`, `service`, `issue_code`, `message`, and `remediation`).
 
-| Issue Code | Side | Meaning | Recommended Fix |
-| :--- | :--- | :--- | :--- |
-| `ALIAS_NOT_PRIMARY_SMTP` | Source | Source email is a secondary alias | Replace with the Primary SMTP address shown in the finding. |
-| `UNLICENSED_SOURCE` / `MAILBOX_NOT_ENABLED` | Source | Missing M365 license or inactive Exchange mailbox | Assign an Exchange Online license and verify mailbox provisioning. |
-| `ONEDRIVE_NOT_PROVISIONED` | Source | User's OneDrive site has not been provisioned | Assign a SharePoint/OneDrive license and provision OneDrive. |
-| `SITE_NOT_FOUND` / `SOURCE_FOLDER_NOT_FOUND` | Source | SharePoint site, library, or folder path not reachable | Check URL spelling/path and verify `Sites.Read.All` under Microsoft Graph. |
-| `SP_SITE_SUBSITE_CONFLICT` / `SP_NESTED_FOLDER_CONFLICT` | CSV | CSV maps both a parent site/folder and a nested child | Remove the overlap or split into separate runs. |
-| `INVALID_DESTINATION_ID` | CSV | `Target GSharedDrive` is not a valid `0A...` ID | Paste the Shared Drive ID from the Drive URL (starts with `0A`). |
-| `TARGET_USER_NOT_FOUND` | Target | Target Google Workspace user does not exist | Provision the account in Google Admin Console. |
-| `TARGET_USER_SUSPENDED` / `TARGET_USER_ARCHIVED` | Target | Account is suspended or holds an Archived User (AU) SKU | Restore/unarchive and assign an active Google Workspace license. |
-| `SERVICE_DISABLED_IN_OU` | Target | App (Gmail, Calendar, Contacts, Tasks, or Drive) is OFF in OU or unlicensed | Enable the service in the user's OU in Google Admin Console and confirm licensing. |
-| `SHARED_DRIVE_ACCESS_DENIED` | Target | Target user lacks write role on the Shared Drive | Grant **Manager** (`organizer`) or **Content manager** (`fileOrganizer`). |
-| `TARGET_FOLDER_NOT_OWNED` | Target | Target user does not own the My Drive destination folder | Target a folder owned by `Target GUser` (or omit folder ID to use root). |
-| `DWD_NOT_PROPAGATED` | Target | Google rejected DWD impersonation for the scope | Confirm DWD Client ID & scopes in Admin Console (allow propagation time). |
+### Row Statuses & Severity Precedence
+
+Row status is determined strictly by the highest-severity finding recorded on that row (`ERROR` > `WARNING` > `SKIPPED` > `PASS`):
+
+| Row Status | Criteria | Included in *Clean PASS CSV* | Action |
+| :--- | :--- | :---: | :--- |
+| **`PASS`** | Validated completely with zero `ERROR` and zero `WARNING` findings. | Yes | Ready for migration import. |
+| **`WARN`** | Zero `ERROR` findings, but one or more `WARNING` findings (e.g., disabled source account, API throttling, or non-blocking licensing API error). | No | Review findings; remediate, re-validate transient issues, or explicitly accept expected states. |
+| **`FAIL`** | One or more `ERROR` findings that will block or degrade migration. | No | Route to the responsible administrator by `side`, remediate, and run **Re-validate Failed/Warned**. |
+| **`SKIPPED`** | Row was not evaluated because the run was cancelled prior to completion. | No | Re-run validation; skipped rows are never counted as `PASS`. |
+
+> **Multi-finding rows & counts:** A single row can emit multiple findings of different severities (for example, one `ERROR` and one `WARNING`). In that case, the row is counted under **`FAIL`** while the aggregate findings counter tallies all errors and warnings independently. Likewise, exported CSV reports write one record per finding referencing the same `row_number`, so the exported file may contain more lines than the input CSV.
+
+### Report Ownership (`side`), Overview Cards & Exports
+
+Exported CSV reports include `row_number`, `status`, `severity`, `side`, `service`, `issue_code`, `source`, `target`, `message`, and `remediation`. For large waves, filter or pivot by **`side`** → **`issue_code`** to route remediation cleanly:
+
+| `side` | Remediation Scope | Typical Root Causes |
+| :--- | :--- | :--- |
+| **`CSV`** | Migration Operations / Input Data | File encoding/format, mismatched headers, malformed addresses/URLs, duplicates, overlapping SharePoint paths. |
+| **`CONNECTION`** | App Registration & GCP / DWD Setup | Invalid credentials, missing Entra ID Graph roles/admin consent, unauthorized DWD scopes, disabled GCP APIs. |
+| **`SOURCE_MSFT`** | Microsoft 365 Administration | Missing/disabled/unlicensed users, secondary aliases, inactive mailboxes, unprovisioned OneDrive, missing sites/libraries/folders. |
+| **`TARGET_GWS`** | Google Workspace Administration | Unprovisioned, suspended, archived, or unlicensed accounts; OU-disabled services; missing Shared Drives or insufficient roles. |
+
+- **Overview Dashboard Cards (`Failed` vs. `Blocked`):** Per-data-type cards (`Mail`, `Calendar`, `Contacts`, `Tasks`, `SharePoint`, `OneDrive`, `Google Drive`) distinguish between **Failed** (the service-specific probe returned an error) and **Blocked** (an upstream CSV or account-level error such as `TARGET_USER_NOT_FOUND`, `TARGET_USER_SUSPENDED`, `TARGET_USER_ARCHIVED`, `SOURCE_USER_NOT_FOUND`, or `SOURCE_ACCESS_DENIED` prevented service probing).
+- **Sliced Exports & Targeted Re-Runs:**
+  - **Export Clean PASS CSV** — Verified `PASS` rows only, preserving original input headers in plain UTF-8 (no BOM) for direct migration tool upload.
+  - **Export Failures/Warnings CSV** — Actionable `FAIL` and `WARN` findings only (UTF-8 with BOM for clean Excel rendering).
+  - **Export Full Report (CSV / JSON)** — Complete run audit trail including `PASS` and `SKIPPED` rows.
+  - **Re-validate Failed/Warned** — Re-checks only non-passing rows and merges newly passing rows into the active report.
+
+---
+
+### Error Codes — Target Google Workspace (`TARGET_GWS`)
+
+| Issue Code | Severity | Cause | Recommended Remediation |
+| :--- | :---: | :--- | :--- |
+| `TARGET_USER_NOT_FOUND` | `ERROR` | Google Admin SDK returned `404`; destination account does not exist. | Provision the user in Google Admin Console or correct the email address in the CSV. |
+| `TARGET_USER_SUSPENDED` | `ERROR` | Destination Google Workspace account is suspended. | Restore/unsuspend the account prior to migration. |
+| `TARGET_USER_ARCHIVED` | `ERROR` | Destination user is archived (`archived=true`) or holds an Archived User (`101034`) SKU. | Unarchive the user and assign an active Google Workspace license. |
+| `UNLICENSED_TARGET` | `ERROR` | Destination user lacks a configured required Workspace license (`google.required_workspace_product_ids`). | Assign the required Google Workspace SKU. |
+| `SERVICE_DISABLED_IN_OU` | `ERROR` | Gmail, Calendar, Contacts, Tasks, or Drive is turned OFF in the user's OU or not included in their license. *(In Smart OU mode, messages include `[OU <path>] (confirmed via ...)`.)* | Enable the service for the target Organizational Unit in Google Admin Console and confirm licensing. |
+| `TARGET_SERVICE_UNREACHABLE` | `ERROR` | Service probe returned an unexpected non-2xx HTTP response. | Inspect the HTTP status/message detail and re-validate after addressing any upstream Google service or authorization issue. |
+| `SHARED_DRIVE_NOT_FOUND` | `ERROR` | Shared Drive ID (`0A...`) does not exist or is not visible to `Target GUser`. | Verify the Shared Drive ID and add `Target GUser` as a member. |
+| `SHARED_DRIVE_ACCESS_DENIED` | `ERROR` | `Target GUser` lacks write capability on the target Shared Drive. | Grant **Manager** (`organizer`) or **Content manager** (`fileOrganizer`) role on the Shared Drive. |
+| `TARGET_FOLDER_NOT_FOUND` | `ERROR` | Destination Drive folder ID does not exist, is inaccessible, or is in the Trash. | Restore the folder or provide a valid destination folder ID. |
+| `TARGET_FOLDER_NOT_OWNED` | `ERROR` | Destination My Drive folder is not owned by `Target GUser`. | Target a folder owned by `Target GUser`, map to a Shared Drive, or omit the folder ID to target root. |
+| `TARGET_THROTTLED` | `WARNING` *(probes/licensing)*<br>`ERROR` *(directory lookup)* | Google API rate limit (`HTTP 429`) persisted after automatic backoff. | Re-run affected rows via **Re-validate Failed/Warned** or lower `google.concurrency`. |
+| `TARGET_API_ERROR` | `WARNING` *(licensing)*<br>`ERROR` *(directory/Drive)* | Unexpected Google API error (for example, `licensing.googleapis.com` disabled in GCP or transient 5xx). | Review the response detail; verify required GCP APIs are enabled and re-validate. |
+
+---
+
+### Error Codes — Source Microsoft 365: Exchange Online / MCCT (`SOURCE_MSFT`)
+
+| Issue Code | Severity | Cause | Recommended Remediation |
+| :--- | :---: | :--- | :--- |
+| `SOURCE_USER_NOT_FOUND` | `ERROR` | Source account or Exchange resource was not found in Entra ID (`HTTP 404`). | Verify the mailbox address in Microsoft 365 or remove obsolete entries from the CSV. |
+| `SOURCE_USER_DISABLED` | `WARNING` | Entra ID account is disabled (`accountEnabled=false`). | Confirm whether disabled accounts are in migration scope or should be excluded/re-enabled. |
+| `ALIAS_NOT_PRIMARY_SMTP` | `ERROR` | Input email is a secondary proxy/alias rather than the user's Primary SMTP address (with *Reject Aliases* enabled). | Replace the CSV value with the Primary SMTP address reported in the finding. |
+| `UNLICENSED_SOURCE` | `ERROR` *(no license)*<br>`WARNING` *(no Exchange plan)* | User has no assigned M365 license (`ERROR`), or holds a license without an active Exchange Online service plan (`WARNING`). | Assign or enable an Exchange Online license, or verify shared/inactive mailbox handling. |
+| `MAILBOX_NOT_ENABLED` | `ERROR` | Mailbox is not enabled for REST/Graph (`MailboxNotEnabledForRESTAPI` / `MailboxNotHostedInExchangeOnline`). | Confirm an active Exchange Online mailbox is provisioned (not on-premises or soft-deleted). |
+| `MAILBOX_MOVE_IN_PROGRESS` | `ERROR` | Exchange reported `ErrorMailboxMoveInProgress`. | Wait for the mailbox move to complete and re-validate. |
+| `SOURCE_SERVICE_UNREACHABLE` | `ERROR` | Graph reachability probe for Mail, Calendar, Contacts, or Tasks returned an unexpected error. | Inspect the Graph error code in the message (often missing optional `Tasks.Read.All` permission or transient 5xx). |
+| `SOURCE_FOLDER_NOT_FOUND` | `ERROR` | Specified source mail folder path (or SharePoint/OneDrive folder path) does not exist. | Verify exact folder path spelling and hierarchy in the source mailbox or library. |
+| `SOURCE_DUPLICATE_FOLDER_NAME` | `ERROR` | Multiple sibling Exchange mail folders share the same case-insensitive display name. | Rename duplicate sibling folders prior to migration. |
+| `SOURCE_ACCESS_DENIED` | `ERROR` | Microsoft Graph returned `HTTP 403` reading the user or workload. | Verify Entra ID application permissions, Admin Consent, and Exchange Application Access Policies / RBAC scope. |
+| `SOURCE_THROTTLED` | `WARNING` *(probes)*<br>`ERROR` *(directory lookup)* | Microsoft Graph returned `HTTP 429` after automatic retries. | Run **Re-validate Failed/Warned** or lower `msft.concurrency`. |
+
+---
+
+### Error Codes — Source Microsoft 365: SharePoint Online & OneDrive (`SOURCE_MSFT`)
+
+| Issue Code | Severity | Cause | Recommended Remediation |
+| :--- | :---: | :--- | :--- |
+| `ONEDRIVE_NOT_PROVISIONED` | `ERROR` | User's OneDrive for Business site or default library is not provisioned (`HTTP 404`). | Assign a SharePoint/OneDrive license and initialize OneDrive, or remove empty accounts from scope. |
+| `SITE_NOT_FOUND` | `ERROR` | SharePoint site URL returned `HTTP 404`. | Verify exact site URL spelling and confirm the site is active (not deleted). |
+| `SITE_LOCKED_OR_READONLY` | `WARNING` | Site or OneDrive drive quota reports `locked` or `readonly` state. | Confirm read-only access satisfies migration requirements, or unlock the site if locked. |
+| `SUBSITE_IN_COLLECTION_COLUMN` | `ERROR` | Subsite or child path was supplied in a root site collection (`Source SPSite`) column. | Provide the root site collection URL or move the entry to the subsite column. |
+| `LIBRARY_OR_LIST_NOT_FOUND` | `ERROR` | Specified Document Library, default library, or SharePoint List does not exist on the site. | Confirm exact library/list name on the target site. |
+| `LIBRARY_TYPE_MISMATCH` | `ERROR` | A Document Library was mapped under `Source SPList`. | Move the mapping to the `Source SPLibrary` column. |
+| `SITE_ACCESS_DENIED` | `ERROR` | Microsoft Graph returned `HTTP 403` for the site, drive, library, or folder. | Confirm **Microsoft Graph** `Sites.Read.All` (with Admin Consent) is granted and verify site lock state. |
+
+*(Folder-level path misses under SharePoint/OneDrive emit `SOURCE_FOLDER_NOT_FOUND`, listed above.)*
+
+---
+
+### Error Codes — Connection & Preflight (`CONNECTION`)
+
+| Issue Code | Severity | Cause | Recommended Remediation |
+| :--- | :---: | :--- | :--- |
+| `AUTH_FAILED` | `ERROR` | Entra ID token acquisition failed. | Verify `Tenant ID`, `Client ID`, and `Client Secret` / certificate (confirm the secret is active and not expired). |
+| `PERMISSION_MISSING` | `ERROR` *(required)*<br>`WARNING` *(optional)* | Entra ID access token is missing required or optional Microsoft Graph application roles. | Add the listed Graph application permissions in Entra ID and click **Grant admin consent**. |
+| `DWD_NOT_PROPAGATED` | `ERROR` | Google Domain-Wide Delegation rejected token exchange for one or more scopes (specific rejected scopes are listed in the message). | Authorize the exact scope(s) on the Service Account numeric Client ID in Google Admin Console (`apps.licensing` has no `.readonly` suffix) and allow propagation time. |
+| `API_NOT_ENABLED` | `ERROR` | A required Google Cloud API (e.g., `admin.googleapis.com`, `licensing.googleapis.com`, `gmail.googleapis.com`) is disabled in the GCP project. | Enable the named API in Google Cloud Console for the Service Account's project, wait 1–2 minutes, and click **Save & Validate**. |
+| `CONNECTION_ERROR` | `ERROR` | Network/DNS failure, unexpected preflight HTTP status, or an isolated unexpected per-row exception. | Verify outbound HTTPS egress and re-test; attach an **Export Support Bundle** archive if the error persists. |
+
+---
+
+### Error Codes — Offline CSV & Schema Validation (`CSV`)
+
+Offline checks execute immediately upon selecting a CSV file, prior to any live API calls:
+
+| Issue Code(s) | Severity | Cause | Recommended Remediation |
+| :--- | :---: | :--- | :--- |
+| `CSV_INVALID_EXTENSION`, `CSV_BINARY_OR_ENCODING`, `CSV_EMPTY`, `CSV_INVALID_SYNTAX` | `ERROR` | Input is not a valid UTF-8 plain-text `.csv` (e.g., binary `.xlsx` renamed to `.csv`, null bytes, empty file, or RFC-4180 quoting error). | Re-export from Excel or Sheets as plain-text UTF-8 CSV. |
+| `CSV_TRAILING_HEADER_COMMA`, `CSV_INVALID_HEADER`, `CSV_DUPLICATE_HEADER`, `CSV_WORKLOAD_MISMATCH` | `ERROR` | Header row contains blank/trailing columns, duplicate names, invalid prefixes, or columns for a different workload. | Generate a clean header via **Export CSV Template** for the selected workload. |
+| `CSV_COLUMN_COUNT_MISMATCH`, `CSV_EMPTY_REQUIRED_CELL` | `ERROR` | Row column count does not match the header row, or a required source/target cell is empty. | Correct malformed delimiters/quotes and populate all required cells. |
+| `INVALID_EMAIL_FORMAT`, `INVALID_URL_FORMAT`, `INVALID_DESTINATION_ID` | `ERROR` *(WARN when `http://` is normalized to `https://`)* | Invalid email syntax, malformed SharePoint/OneDrive URL or traversal segment (`..`), or invalid Shared Drive ID (must begin with `0A`). | Correct the address, URL, or `0A...` Shared Drive ID. |
+| `DUPLICATE_SOURCE_KEY` | `ERROR` | Duplicate source user or identical SharePoint/OneDrive URL + folder path in the same CSV. | Deduplicate rows so each source entity appears once. |
+| `SP_SITE_SUBSITE_CONFLICT`, `SP_SITE_LIBRARY_CONFLICT`, `SP_NESTED_FOLDER_CONFLICT`, `SP_LIBRARY_REQUIRED_FOR_FOLDER` | `ERROR` | CSV maps both a parent site/folder and a nested subsite/library/subfolder concurrently, or specifies a folder without `Source SPLibrary`. | Remove overlapping parent/child mappings or supply `Source SPLibrary`. |
+| `SP_OVERLAPPING_URL_DUPLICATE` | `WARNING` | Overlapping OneDrive parent and child paths detected in the same CSV. | Review and remove redundant child paths to prevent duplicate data transfer. |
 
 ---
 
