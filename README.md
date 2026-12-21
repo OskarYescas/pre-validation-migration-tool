@@ -61,23 +61,34 @@ Your saved tenant profiles (`config/profiles/`), logs, and reports stay untouche
 
 ---
 
-## What's New (Recent Updates)
+## What's New
 
-### December 17, 2026 — Reliability, Diagnostics & Multi-Tenant Polish
-- **One-Click `Export Support Bundle` & Automatic Debug Logs:** Added a button in the bottom-left sidebar that packages secret-redacted rotating logs (`logs/validator.log`), `system_info.json` (OS, Python, app version, Git commit), a sanitized profile status summary (booleans only — zero keys, UUIDs, file paths, or emails), and an optional copy of the latest report JSON into a single `.zip`.
-- **Automatic Live Report Backups:** Every completed (or cancelled) live run automatically writes a timestamped backup JSON to `reports/autosave_<workload>_<timestamp>.json` so results are never lost if the app is closed before exporting.
-- **Fixed Completion & Stale Offline Report Bug:** Fixed a race condition (most visible on Windows) where a completed run could miss its final handoff event and keep **View Full Report →** enabled on the earlier offline CSV pre-check. The button is now disabled after clean offline checks and during active runs, and offline reports are clearly labeled `[OFFLINE CSV PRE-CHECK ONLY — NO LIVE CHECKS]`.
-- **Accurate `SKIPPED` Status on Cancelled Runs:** Rows not reached before clicking **Cancel** are now marked `SKIPPED` (instead of `PASS`), excluded from `PASS` counts and **Export Clean PASS CSV**, and will no longer overwrite prior `FAIL` rows during a cancelled re-validation.
-- **Faster Prefetch on Very Large Tenants:** Added live `"Loading tenant directory..."` status updates during prefetch plus a wave-proportional page budget so validating a small wave (e.g., 2,000 rows) against a massive directory exits prefetch quickly and falls back to parallel direct lookups.
-- **Clearer Offline Overview Cards:** Offline CSV pre-checks now show only a single **CSV Pre-Check** card rather than `100% Ready` cards for Mail/Calendar/Contacts/Tasks/Drive.
-- **Exact Missing DWD Scope & Licensing API Check:** Connection preflight now probes scopes individually on failure to name the exact rejected DWD scope URL (including a hint that `apps.licensing` has no `.readonly` suffix) and verifies `licensing.googleapis.com` is enabled in GCP.
-- **UI & Windows Excel Polish:** Locked **Browse CSV** during active runs, added **`Profile: <name>`** to the Reports header, and switched full/failure CSV exports to UTF-8 with BOM (`utf-8-sig`) so accented names render cleanly in Windows Excel (keeping **Clean PASS CSV** as plain UTF-8 for upload compatibility).
+### Standardized Reporting, High-DPI UI & Documentation
+- **Standardized Sorted 1-Row-Per-User CSV Exports:** Both **Export Full** CSV and **Export Failures CSV** now roll up all findings into one row per user/site, auto-sorted by `status` (`FAIL` → `WARN` → `SKIPPED` → `PASS`) → `owner` → `primary_issue` → `row_number`, with dedicated `msft_issues`, `gws_issues`, and `suggested_source` (Primary SMTP for alias replacements) columns. Companion `.json` exports preserve the full structured per-finding array.
+- **Complete Single-Line API Error Messages:** Parsed Google JSON error payloads cleanly into single-line summaries (up to 500 characters, zero embedded newlines) so full error details display cleanly in both the UI table and Windows Excel exports.
+- **High-DPI & Small-Screen Reports Table Fixes:** Treeview row height now scales dynamically from actual rendered DPI font metrics (preventing compressed rows on Windows 125%–200% scaling), data columns use non-crushing scrollable widths, initial window size fits within laptop monitor bounds, and the Reports view adds a **`▾ Hide Overview`** collapse toggle plus a draggable split divider above the remediation pane.
+- **Blocked Data-Type Card Filtering:** Clicking any Overview readiness card (for example, `Google Drive` with `blocked` rows) now displays both direct service findings and upstream account/CSV-blocked rows.
+- **Complete Status & Error Code Reference:** Added a full reference table covering row statuses, ownership routing (`owner` / `side`), CSV columns, and all canonical `IssueCode` values.
 
-### December 11, 2026 — High-Scale Engine & Quota Safety
-- **Incremental JSONL Checkpointing & Resume (`--checkpoint`):** CLI runs now support crash-tolerant resume with automatic workload, CSV SHA-256 hash, and row source/target verification.
+### Google Licensing Quota Safety & Prefetch
+- **Decoupled Bulk Archived User License Prefetch:** On very large Google Workspace tenants where `admin/directory/v1/users` exceeds the wave page budget, the engine now independently bulk-fetches Archived User (`101034`) licenses (`1,000`/page) instead of issuing thousands of per-user Licensing calls.
+- **Automatic Retry & Pacing on Google `403` Quota Errors:** `AiohttpClient` now detects Google's HTTP `403` `Quota exceeded` / `rateLimitExceeded` responses (excluding `accessNotConfigured`), applies exponential backoff and per-host adaptive throttling, caps per-user Licensing fallback concurrency, skips redundant AU checks when Admin SDK already reports `archived=true`, and classifies exhausted quota responses accurately as `TARGET_THROTTLED`.
+- **Official Per-User Licensing Endpoint Path:** Fixed fallback per-user license lookups to use Google's `GET /product/{productId}/sku/{skuId}/user/{userId}` (`licenseAssignments.get`) path.
+
+### Reliability, Diagnostics & Multi-Tenant Polish
+- **One-Click `Export Support Bundle` & Automatic Debug Logs:** Packages secret-redacted rotating logs (`logs/validator.log`), `system_info.json` (OS, Python, app version, Git commit), a sanitized profile status summary (booleans only — zero keys, UUIDs, file paths, or emails), and an optional copy of the latest report JSON into a single `.zip`.
+- **Automatic Live Report Backups:** Every completed (or cancelled) live run automatically writes a timestamped backup JSON to `reports/autosave_<workload>_<timestamp>.json` so results are preserved even if the app is closed before exporting.
+- **Completion & Offline Pre-Check Guards:** Fixed a thread-handoff race condition (most visible on Windows) on run completion, disabled **View Full Report →** during active runs and after clean offline checks, labeled offline reports `[OFFLINE CSV PRE-CHECK ONLY — NO LIVE CHECKS]`, and scoped offline Overview cards to a single **CSV Pre-Check** card.
+- **Accurate `SKIPPED` Status on Cancelled Runs:** Rows not reached before clicking **Cancel** are marked `SKIPPED` (never `PASS`), excluded from **Export Clean PASS CSV**, and never overwrite prior `FAIL` rows during a cancelled re-validation.
+- **Faster Prefetch on Very Large Tenants:** Added live `"Loading tenant directory..."` status updates during prefetch plus a wave-proportional page budget so small waves against massive directories transition quickly to parallel lookups.
+- **Exact Missing DWD Scope & Licensing API Preflight:** Connection preflight probes scopes individually on failure to identify the exact rejected DWD scope URL (noting that `apps.licensing` has no `.readonly` suffix) and verifies `licensing.googleapis.com` is enabled in GCP.
+- **UI & Windows Excel Polish:** Locked **Browse CSV** during active runs, added **`Profile: <name>`** to the Reports header, and wrote Full/Failures CSV exports as UTF-8 with BOM (`utf-8-sig`) while keeping **Clean PASS CSV** as plain UTF-8 for upload compatibility.
+
+### High-Scale Engine & Quota Safety
+- **Incremental JSONL Checkpointing & Resume (`--checkpoint`):** CLI runs support crash-tolerant resume with automatic workload, CSV SHA-256 hash, and row source/target verification.
 - **Dynamic `$batch` Sizing & Wave Deduplication:** MCCT dynamically packs up to `20 / enabled_services` users per Microsoft Graph `$batch` POST; SharePoint/OneDrive deduplicates repeated site URLs and default drives within each wave.
-- **Adaptive Throttling & Retry Safety:** Added RFC 7231 HTTP-date `Retry-After` parsing (honored up to 120s with jitter), per-host adaptive `429` pacing, unified `$batch` retry budgeting (eliminating outer × inner retry multiplication), and per-row exception isolation so a single unexpected error never aborts a full run.
-- **Prefetch, Smart OU & LRU Hardening:** Incomplete/cancelled directory prefetches return `None` instead of partial indexes; primary addresses take precedence over secondary `smtp:` aliases; Smart OU mode requires 2-user confirmation before caching structural failures and never caches transient `429`/`5xx` errors; async Google DWD token cache uses true LRU eviction; added GitHub Actions CI (`ruff` + `pytest`).
+- **Adaptive Throttling & Retry Safety:** RFC 7231 HTTP-date `Retry-After` parsing (honored up to 120s with jitter), per-host adaptive `429` pacing, unified `$batch` retry budgeting (eliminating outer × inner retry multiplication), and per-row exception isolation so a single unexpected error never aborts a full run.
+- **Prefetch, Smart OU & LRU Hardening:** Incomplete/cancelled directory prefetches return `None` instead of partial indexes; primary addresses take precedence over secondary `smtp:` aliases; Smart OU mode requires 2-user confirmation before caching structural failures and never caches transient `429`/`5xx` errors; async Google DWD token cache uses true LRU eviction; GitHub Actions CI runs `ruff` and `pytest`.
 
 ---
 
@@ -157,7 +168,7 @@ You can choose the right speed vs. depth trade-off per run (in the UI segmented 
 | **Full Per-User** | `--deep-mode per_user` *(or `--deep`)* | Admin SDK + Licensing + **1 combined multi-scope DWD probe for every user** | Smaller batches or strict per-user app license audits |
 | **Fast (Admin)** | `--deep-mode off` | Admin SDK user status (exists, suspended, archived) + Licensing API only *(Shared Drive / folder checks still run via DWD cache)* | Fastest directory & license sweep |
 
-> **Note on individually unlicensed users (e.g., Cloud Identity Free):** Because `google.required_workspace_product_ids` defaults to empty, **`Smart OU`** and **`Fast (Admin)`** catch OU-disabled services and Archived User (AU) SKUs, but won't flag an individual non-archived user who has no Workspace license at all. To catch individually unlicensed users, either use **`Full Per-User`** mode or configure `google.required_workspace_product_ids` (e.g., `["101002"]`) in `config/settings.yaml`.
+> **Note on individually unlicensed users (e.g., Cloud Identity Free):** Because `google.required_workspace_product_ids` defaults to empty, **`Smart OU`** and **`Fast (Admin)`** catch OU-disabled services and Archived User (AU) SKUs, but won't flag an individual non-archived user who has no Workspace license at all. To catch individually unlicensed users, either use **`Full Per-User`** mode or configure `google.required_workspace_product_ids` using `productId:skuId` format (e.g., `["101002:1010020020"]`) in `config/settings.yaml` so checks work seamlessly across both bulk prefetch and per-user fallback.
 
 ### Under-the-Hood Optimizations
 
