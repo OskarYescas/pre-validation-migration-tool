@@ -621,6 +621,18 @@ class ReportExportAndGuidesTests(unittest.TestCase):
             self.assertEqual(row2["warning_count"], "0")
             self.assertEqual(row2["details"], "All checks passed")
 
+    def test_treeview_rowheight_scales_with_high_dpi_font_metrics(self) -> None:
+        from validator_ui.theme import compute_treeview_rowheight
+
+        # 100% DPI (~15-16px linespace) -> comfortable >=30px row
+        self.assertGreaterEqual(compute_treeview_rowheight(15), 30)
+        # 150% Windows DPI (~24px linespace) -> scales up to ~46px so rows never compress
+        self.assertGreaterEqual(compute_treeview_rowheight(24), 44)
+        # 200% DPI (~32px linespace) -> scales up cleanly
+        self.assertGreaterEqual(compute_treeview_rowheight(32), 56)
+        # Invalid / zero metric falls back safely to min_height
+        self.assertEqual(compute_treeview_rowheight(0), 30)
+
 
 if __name__ == "__main__":
     unittest.main()

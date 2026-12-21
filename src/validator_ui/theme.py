@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from tkinter import font as tkfont
 from tkinter import ttk
 
 import customtkinter as ctk
@@ -69,8 +70,21 @@ def status_colors(status: str) -> tuple[tuple[str, str], tuple[str, str]]:
     return NEUTRAL_BADGE, NEUTRAL_BADGE_BG
 
 
+def resolved_color(pair: tuple[str, str]) -> str:
+    """Resolves an adaptive (light, dark) color pair to the hex value for the active mode."""
+    dark = ctk.get_appearance_mode().lower() == "dark"
+    return pair[1] if dark else pair[0]
+
+
+def compute_treeview_rowheight(linespace: int, *, min_height: int = 30) -> int:
+    """Computes a comfortable Treeview row height from actual DPI-scaled font metrics."""
+    if linespace <= 0:
+        return min_height
+    return max(min_height, round(linespace * 1.65) + 6)
+
+
 def configure_treeview_style(style_name: str = "Validator.Treeview") -> None:
-    """Styles ttk.Treeview to match the active CustomTkinter Light/Dark mode."""
+    """Styles ttk.Treeview to match Light/Dark mode with DPI-aware row heights."""
     mode = ctk.get_appearance_mode().lower()
     dark = mode == "dark"
     bg = "#1E242E" if dark else "#FFFFFF"
@@ -79,6 +93,14 @@ def configure_treeview_style(style_name: str = "Validator.Treeview") -> None:
     heading_fg = "#E2E8F0" if dark else "#1E293B"
     selected_bg = "#1D3456" if dark else "#D2E3FC"
     selected_fg = "#FFFFFF" if dark else "#0F172A"
+
+    # Measure actual rendered font height so Windows 125%/150%/200% DPI scaling never squashes rows.
+    linespace = 16
+    with suppress(Exception):
+        probe_font = tkfont.Font(family=FONT_FAMILY, size=11)
+        linespace = int(probe_font.metrics("linespace"))
+    row_height = compute_treeview_rowheight(linespace)
+    heading_pad_y = max(6, round(linespace * 0.35))
 
     style = ttk.Style()
     with suppress(Exception):
@@ -90,7 +112,7 @@ def configure_treeview_style(style_name: str = "Validator.Treeview") -> None:
         foreground=fg,
         fieldbackground=bg,
         borderwidth=0,
-        rowheight=28,
+        rowheight=row_height,
         font=(FONT_FAMILY, 11),
     )
     style.map(
@@ -104,7 +126,7 @@ def configure_treeview_style(style_name: str = "Validator.Treeview") -> None:
         foreground=heading_fg,
         relief="flat",
         font=(FONT_FAMILY, 11, "bold"),
-        padding=(8, 6),
+        padding=(8, heading_pad_y),
     )
     style.map(
         f"{style_name}.Heading",

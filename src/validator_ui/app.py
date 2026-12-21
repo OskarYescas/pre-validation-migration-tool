@@ -51,8 +51,13 @@ class ValidatorApp(ctk.CTk):
         super().__init__()
 
         self.title("MSFT → Google Workspace Pre-Migration Validator")
-        self.geometry("1320x840")
-        self.minsize(1080, 700)
+        # Clamp initial geometry to the active display so 1366x768 and 150%-scaled Windows laptops fit cleanly.
+        screen_w = max(960, int(self.winfo_screenwidth()))
+        screen_h = max(640, int(self.winfo_screenheight()))
+        init_w = min(1320, max(920, screen_w - 60))
+        init_h = min(840, max(580, screen_h - 90))
+        self.geometry(f"{init_w}x{init_h}")
+        self.minsize(min(920, init_w), min(580, init_h))
         self.configure(fg_color=theme.SURFACE_BG)
 
         self._pm = ProfileManager(profiles_dir=profiles_dir)

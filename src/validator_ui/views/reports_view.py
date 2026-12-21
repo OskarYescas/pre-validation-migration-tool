@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tkinter as tk
 from contextlib import suppress
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -39,6 +40,7 @@ class ReportsView(ctk.CTkFrame):
         self._selected_remediation_text: str = ""
         self._service_filter_key: str = "ALL"
         self._overview_cards: list[ServiceBreakdown] = []
+        self._overview_collapsed: bool = False
 
         self._build_ui()
 
@@ -135,27 +137,42 @@ class ReportsView(ctk.CTkFrame):
             font=theme.font_subheading(),
             text_color=theme.TEXT_PRIMARY,
         ).pack(side="left")
-        ctk.CTkLabel(
+        self._overview_toggle_btn = ctk.CTkButton(
+            ov_head,
+            text="▾ Hide Overview",
+            width=116,
+            height=24,
+            font=theme.font_small(),
+            fg_color=theme.NEUTRAL_BADGE_BG,
+            text_color=theme.TEXT_PRIMARY,
+            hover_color=theme.NAV_HOVER_BG,
+            command=self._toggle_overview,
+        )
+        self._overview_toggle_btn.pack(side="right", padx=(10, 0))
+        self._overview_hint_lbl = ctk.CTkLabel(
             ov_head,
             text="Click any card to filter rows by that data type",
             font=theme.font_small(),
             text_color=theme.TEXT_MUTED,
-        ).pack(side="right")
+        )
+        self._overview_hint_lbl.pack(side="right")
 
         self._cards_frame = ctk.CTkFrame(self._overview_card, fg_color="transparent")
         self._cards_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
 
-        takeaway_box = ctk.CTkFrame(self._overview_card, fg_color=theme.SURFACE_BG, corner_radius=8)
-        takeaway_box.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self._takeaway_box = ctk.CTkFrame(
+            self._overview_card, fg_color=theme.SURFACE_BG, corner_radius=8
+        )
+        self._takeaway_box.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
         ctk.CTkLabel(
-            takeaway_box,
+            self._takeaway_box,
             text="Key Takeaways",
             font=theme.font_small(),
             text_color=theme.PRIMARY,
             anchor="w",
-        ).pack(fill="x", padx=10, pady=(6, 2))
+        ).pack(fill="x", padx=10, pady=(5, 2))
         self._takeaways_lbl = ctk.CTkLabel(
-            takeaway_box,
+            self._takeaway_box,
             text="Run a validation or load a saved JSON report to see per-data-type readiness and key takeaways.",
             font=theme.font_body(),
             text_color=theme.TEXT_PRIMARY,
@@ -163,7 +180,11 @@ class ReportsView(ctk.CTkFrame):
             anchor="w",
             wraplength=920,
         )
-        self._takeaways_lbl.pack(fill="x", padx=10, pady=(0, 8))
+        self._takeaways_lbl.pack(fill="x", padx=10, pady=(0, 6))
+        self._takeaway_box.bind(
+            "<Configure>",
+            lambda e: self._takeaways_lbl.configure(wraplength=max(320, e.width - 24)),
+        )
 
         # Global findings banner (hidden when empty)
         self._global_banner = ctk.CTkFrame(
@@ -245,11 +266,28 @@ class ReportsView(ctk.CTkFrame):
         )
         self._match_lbl.grid(row=0, column=6, padx=(0, 12), pady=10)
 
-        # Styled ttk.Treeview table card
-        table_card = ctk.CTkFrame(
-            self, fg_color=theme.CARD_BG, corner_radius=10, border_width=1, border_color=theme.BORDER
+        # Draggable vertical split between the Results Table and Row Remediation Details
+        # so smaller / high-DPI laptop screens can expand the table freely.
+        self._split_pane = tk.PanedWindow(
+            self,
+            orient=tk.VERTICAL,
+            bd=0,
+            sashwidth=7,
+            sashpad=2,
+            sashrelief=tk.FLAT,
+            opaqueresize=True,
+            bg=theme.resolved_color(theme.SURFACE_BG),
         )
-        table_card.grid(row=4, column=0, sticky="nsew", pady=(0, 8))
+        self._split_pane.grid(row=4, column=0, sticky="nsew")
+
+        # Styled ttk.Treeview table card (top pane)
+        table_card = ctk.CTkFrame(
+            self._split_pane,
+            fg_color=theme.CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=theme.BORDER,
+        )
         table_card.grid_rowconfigure(0, weight=1)
         table_card.grid_columnconfigure(0, weight=1)
 
@@ -260,22 +298,27 @@ class ReportsView(ctk.CTkFrame):
             show="headings",
             style="Validator.Treeview",
             selectmode="browse",
+            height=8,
         )
+        # Keep non-summary columns non-stretching so narrow / scaled screens don't crush widths;
+        # users can scroll horizontally or drag any header divider cleanly.
         headings = [
-            ("row", "Row", 50, "center"),
-            ("status", "Status", 66, "center"),
-            ("data_type", "Data Type", 110, "w"),
-            ("side", "Side", 110, "w"),
-            ("issues", "Issue Code(s)", 190, "w"),
-            ("source", "Source", 210, "w"),
-            ("target", "Target", 185, "w"),
-            ("summary", "Summary", 280, "w"),
+            ("row", "Row", 58, 48, "center", False),
+            ("status", "Status", 74, 60, "center", False),
+            ("data_type", "Data Type", 115, 80, "w", False),
+            ("side", "Side", 118, 85, "w", False),
+            ("issues", "Issue Code(s)", 215, 130, "w", False),
+            ("source", "Source", 240, 140, "w", False),
+            ("target", "Target", 205, 130, "w", False),
+            ("summary", "Summary", 340, 180, "w", True),
         ]
-        for col_id, text, width, anchor in headings:
+        for col_id, text, width, min_w, anchor, stretch in headings:
             self._tree.heading(
                 col_id, text=text, command=lambda c=col_id: self._sort_by(c)
             )
-            self._tree.column(col_id, width=width, minwidth=50, anchor=anchor)
+            self._tree.column(
+                col_id, width=width, minwidth=min_w, anchor=anchor, stretch=stretch
+            )
 
         y_scroll = ttk.Scrollbar(table_card, orient="vertical", command=self._tree.yview)
         x_scroll = ttk.Scrollbar(table_card, orient="horizontal", command=self._tree.xview)
@@ -352,20 +395,23 @@ class ReportsView(ctk.CTkFrame):
         self._first_page_btn.pack(side="right")
 
         self._tree.bind("<<TreeviewSelect>>", self._on_row_select)
-        self.refresh_theme()
 
-        # Bottom Row Details & Remediation pane
+        # Bottom Row Details & Remediation pane (resizable via draggable divider)
         detail_card = ctk.CTkFrame(
-            self, fg_color=theme.CARD_BG, corner_radius=10, border_width=1, border_color=theme.BORDER
+            self._split_pane,
+            fg_color=theme.CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=theme.BORDER,
         )
-        detail_card.grid(row=5, column=0, sticky="ew")
+        detail_card.grid_rowconfigure(1, weight=1)
         detail_card.grid_columnconfigure(0, weight=1)
 
         det_top = ctk.CTkFrame(detail_card, fg_color="transparent")
-        det_top.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
+        det_top.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 4))
         ctk.CTkLabel(
             det_top,
-            text="Selected Row Findings & Remediation",
+            text="Selected Row Findings & Remediation  (drag divider above to resize)",
             font=theme.font_subheading(),
             text_color=theme.TEXT_PRIMARY,
         ).pack(side="left")
@@ -382,14 +428,33 @@ class ReportsView(ctk.CTkFrame):
         )
         self._copy_rem_btn.pack(side="right")
 
-        self._detail_box = ctk.CTkTextbox(detail_card, height=130, font=theme.font_mono(), wrap="word")
+        self._detail_box = ctk.CTkTextbox(detail_card, height=96, font=theme.font_mono(), wrap="word")
         self._detail_box.insert("1.0", "Select any row above to view full findings and remediation steps.")
         self._detail_box.configure(state="disabled")
-        self._detail_box.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self._detail_box.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 8))
+
+        self._split_pane.add(table_card, minsize=150, stretch="always")
+        self._split_pane.add(detail_card, minsize=90, height=130, stretch="never")
+        self.refresh_theme()
+
+    def _toggle_overview(self) -> None:
+        self._overview_collapsed = not self._overview_collapsed
+        if self._overview_collapsed:
+            self._cards_frame.grid_remove()
+            self._takeaway_box.grid_remove()
+            self._overview_hint_lbl.pack_forget()
+            self._overview_toggle_btn.configure(text="▸ Show Overview")
+        else:
+            self._cards_frame.grid()
+            self._takeaway_box.grid()
+            self._overview_hint_lbl.pack(side="right")
+            self._overview_toggle_btn.configure(text="▾ Hide Overview")
 
     def refresh_theme(self) -> None:
         theme.configure_treeview_style("Validator.Treeview")
         theme.apply_treeview_status_tags(self._tree)
+        with suppress(Exception):
+            self._split_pane.configure(bg=theme.resolved_color(theme.SURFACE_BG))
 
     def _render_overview_cards(self) -> None:
         for child in self._cards_frame.winfo_children():
