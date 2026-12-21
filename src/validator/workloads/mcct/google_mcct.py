@@ -11,7 +11,12 @@ from validator.auth.google_dwd import GoogleTokenProvider, acquire_google_token
 from validator.clients.http import HttpClient, HttpResponse
 from validator.core.config import GoogleConfig, McctConfig
 from validator.core.models import Finding, IssueCode, Severity, Side
-from validator.workloads.google_common import check_google_user_licenses
+from validator.workloads.google_common import (
+    check_google_user_licenses,
+    extract_google_error_detail,
+    format_google_error,
+    is_google_quota_error,
+)
 from validator.workloads.prefetch import GoogleUserDirectory
 
 # Lightweight 1-item DWD probes to catch missing per-product license or OU service OFF.
@@ -39,28 +44,11 @@ TARGET_MCCT_PROBES: dict[str, tuple[str, str, dict[str, str]]] = {
 }
 
 
-def _extract_google_error_detail(resp: HttpResponse) -> tuple[str, str]:
-    """Extracts concise (reason, message) from a Google API JSON error response."""
-    try:
-        payload = resp.json()
-        err = payload.get("error")
-        if isinstance(err, dict):
-            msg = str(err.get("message", "")).strip()
-            reasons: list[str] = []
-            for item in err.get("errors") or []:
-                if isinstance(item, dict) and item.get("reason"):
-                    reasons.append(str(item["reason"]))
-            return ",".join(reasons), msg
-        if isinstance(err, str):
-            return err, str(payload.get("error_description", "")).strip()
-    except ValueError:
-        pass
-    collapsed = " ".join(resp.body[:300].split())
-    return "", collapsed
+_extract_google_error_detail = extract_google_error_detail
 
 
 def _classify_google_probe_error(service: str, target_email: str, resp: HttpResponse) -> Finding:
-    reason, clean_msg = _extract_google_error_detail(resp)
+    reason, clean_msg = extract_google_error_detail(resp)
     lower = f"{reason} {clean_msg} {resp.body[:400]}".lower()
     if any(
         marker in lower
@@ -100,16 +88,20 @@ def _classify_google_probe_error(service: str, target_email: str, resp: HttpResp
             message=f"DWD authorization failed probing {service} for '{target_email}'.",
             remediation="Verify DWD client ID and scopes in Admin Console (allow up to 24h).",
         )
-    if resp.status == 429:
+    if is_google_quota_error(resp):
+        detail = format_google_error(resp)
         return Finding(
             code=IssueCode.TARGET_THROTTLED,
             severity=Severity.WARNING,
             side=Side.TARGET_GWS,
             service=service,
-            message=f"Rate-limited probing {service} for '{target_email}' (HTTP 429).",
+            message=(
+                f"Rate/quota limit probing {service} for '{target_email}' "
+                f"(HTTP {resp.status}): {detail}"
+            ),
             remediation="Lower google.concurrency and retry.",
         )
-    detail = clean_msg or " ".join(resp.body[:200].split())
+    detail = format_google_error(resp)
     return Finding(
         code=IssueCode.TARGET_SERVICE_UNREACHABLE,
         severity=Severity.ERROR,
@@ -172,7 +164,7 @@ class GoogleMcctValidator:
     async def _lookup_user(
         self, target_email: str
     ) -> tuple[dict[str, Any] | None, HttpResponse]:
-        if self._directory is not None:
+        if self._directory is not None and self._directory.users_prefetched:
             user = self._directory.lookup_user(target_email)
             if user is not None:
                 return user, HttpResponse(status=200, body="{}")
@@ -208,13 +200,16 @@ class GoogleMcctValidator:
                 Finding(
                     code=(
                         IssueCode.TARGET_THROTTLED
-                        if resp.status == 429
+                        if is_google_quota_error(resp)
                         else IssueCode.TARGET_API_ERROR
                     ),
                     severity=Severity.ERROR,
                     side=Side.TARGET_GWS,
                     service="directory",
-                    message=f"Admin SDK users.get returned HTTP {resp.status}: {resp.body[:300]}",
+                    message=(
+                        f"Admin SDK users.get returned HTTP {resp.status}: "
+                        f"{format_google_error(resp)}"
+                    ),
                 )
             )
             return findings
@@ -245,7 +240,7 @@ class GoogleMcctValidator:
             )
 
         # Enterprise License Manager check (O(1) when bulk-prefetched, else API call).
-        license_findings = await self._check_licenses(target_email)
+        license_findings = await self._check_licenses(target_email, skip_au_check=is_archived)
         findings.extend(license_findings)
         has_license_issue = any(
             f.code in {IssueCode.TARGET_USER_ARCHIVED, IssueCode.UNLICENSED_TARGET}
@@ -382,23 +377,26 @@ class GoogleMcctValidator:
         results = await asyncio.gather(*(_probe_service(svc) for svc in services))
         return [f for f in results if f is not None]
 
-    async def _check_licenses(self, target_email: str) -> list[Finding]:
+    async def _check_licenses(
+        self, target_email: str, *, skip_au_check: bool = False
+    ) -> list[Finding]:
         if self._directory is not None and self._directory.au_prefetched:
             findings: list[Finding] = []
-            au_sku = self._directory.lookup_au_sku(target_email)
-            if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
-                findings.append(
-                    Finding(
-                        code=IssueCode.TARGET_USER_ARCHIVED,
-                        severity=Severity.ERROR,
-                        side=Side.TARGET_GWS,
-                        service="licensing",
-                        message=(
-                            f"Target user '{target_email}' holds Archived User SKU '{au_sku}'."
-                        ),
-                        remediation="Replace Archived User SKU with an active Workspace license.",
+            if not skip_au_check:
+                au_sku = self._directory.lookup_au_sku(target_email)
+                if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
+                    findings.append(
+                        Finding(
+                            code=IssueCode.TARGET_USER_ARCHIVED,
+                            severity=Severity.ERROR,
+                            side=Side.TARGET_GWS,
+                            service="licensing",
+                            message=(
+                                f"Target user '{target_email}' holds Archived User SKU '{au_sku}'."
+                            ),
+                            remediation="Replace Archived User SKU with an active Workspace license.",
+                        )
                     )
-                )
             for pid in self._cfg.required_workspace_product_ids:
                 has_prod = self._directory.has_required_product(pid, target_email)
                 if has_prod is False:
@@ -418,5 +416,9 @@ class GoogleMcctValidator:
             return findings
 
         return await check_google_user_licenses(
-            self._http, self._cfg, await self._admin_headers(), target_email
+            self._http,
+            self._cfg,
+            await self._admin_headers(),
+            target_email,
+            skip_au_check=skip_au_check,
         )

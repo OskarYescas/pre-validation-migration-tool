@@ -15,7 +15,11 @@ from validator.auth.google_dwd import (
 from validator.clients.http import HttpClient, HttpResponse
 from validator.core.config import GoogleConfig, SpOdConfig
 from validator.core.models import Finding, IssueCode, Severity, Side
-from validator.workloads.google_common import check_google_user_licenses
+from validator.workloads.google_common import (
+    check_google_user_licenses,
+    format_google_error,
+    is_google_quota_error,
+)
 from validator.workloads.prefetch import GoogleUserDirectory
 
 # Drive API roles that allow migration writes into a Shared Drive.
@@ -100,7 +104,7 @@ class GoogleDriveValidator:
     async def _lookup_user(
         self, target_user: str
     ) -> tuple[dict[str, Any] | None, HttpResponse]:
-        if self._directory is not None:
+        if self._directory is not None and self._directory.users_prefetched:
             user = self._directory.lookup_user(target_user)
             if user is not None:
                 return user, HttpResponse(status=200, body="{}")
@@ -154,13 +158,16 @@ class GoogleDriveValidator:
                     Finding(
                         code=(
                             IssueCode.TARGET_THROTTLED
-                            if user_resp.status == 429
+                            if is_google_quota_error(user_resp)
                             else IssueCode.TARGET_API_ERROR
                         ),
                         severity=Severity.ERROR,
                         side=Side.TARGET_GWS,
                         service="directory",
-                        message=f"Admin SDK users.get returned HTTP {user_resp.status}: {user_resp.body[:300]}",
+                        message=(
+                            f"Admin SDK users.get returned HTTP {user_resp.status}: "
+                            f"{format_google_error(user_resp)}"
+                        ),
                     )
                 )
             return findings, False
@@ -191,7 +198,7 @@ class GoogleDriveValidator:
             )
 
         # Enterprise License Manager check (O(1) when bulk-prefetched).
-        license_findings = await self._check_licenses(target_user)
+        license_findings = await self._check_licenses(target_user, skip_au_check=is_archived)
         findings.extend(license_findings)
         has_license_issue = any(
             f.code in {IssueCode.TARGET_USER_ARCHIVED, IssueCode.UNLICENSED_TARGET}
@@ -318,33 +325,53 @@ class GoogleDriveValidator:
                     remediation="Enable Drive in the user's OU and assign a Drive-eligible license.",
                 )
             ]
+        if is_google_quota_error(probe_resp):
+            return [
+                Finding(
+                    code=IssueCode.TARGET_THROTTLED,
+                    severity=Severity.WARNING,
+                    side=Side.TARGET_GWS,
+                    service="drive",
+                    message=(
+                        f"Rate/quota limit probing Drive for '{target_user}' "
+                        f"(HTTP {probe_resp.status}): {format_google_error(probe_resp)}"
+                    ),
+                    remediation="Lower google.concurrency and retry.",
+                )
+            ]
         return [
             Finding(
                 code=IssueCode.TARGET_SERVICE_UNREACHABLE,
                 severity=Severity.ERROR,
                 side=Side.TARGET_GWS,
                 service="drive",
-                message=f"Drive probe failed for '{target_user}': HTTP {probe_resp.status}",
+                message=(
+                    f"Drive probe failed for '{target_user}': HTTP {probe_resp.status} "
+                    f"{format_google_error(probe_resp)}"
+                ),
             )
         ]
 
-    async def _check_licenses(self, target_user: str) -> list[Finding]:
+    async def _check_licenses(
+        self, target_user: str, *, skip_au_check: bool = False
+    ) -> list[Finding]:
         if self._directory is not None and self._directory.au_prefetched:
             findings: list[Finding] = []
-            au_sku = self._directory.lookup_au_sku(target_user)
-            if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
-                findings.append(
-                    Finding(
-                        code=IssueCode.TARGET_USER_ARCHIVED,
-                        severity=Severity.ERROR,
-                        side=Side.TARGET_GWS,
-                        service="licensing",
-                        message=(
-                            f"Target user '{target_user}' holds Archived User SKU '{au_sku}'."
-                        ),
-                        remediation="Replace Archived User SKU with an active Workspace license.",
+            if not skip_au_check:
+                au_sku = self._directory.lookup_au_sku(target_user)
+                if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
+                    findings.append(
+                        Finding(
+                            code=IssueCode.TARGET_USER_ARCHIVED,
+                            severity=Severity.ERROR,
+                            side=Side.TARGET_GWS,
+                            service="licensing",
+                            message=(
+                                f"Target user '{target_user}' holds Archived User SKU '{au_sku}'."
+                            ),
+                            remediation="Replace Archived User SKU with an active Workspace license.",
+                        )
                     )
-                )
             for pid in self._cfg.required_workspace_product_ids:
                 has_prod = self._directory.has_required_product(pid, target_user)
                 if has_prod is False:
@@ -364,7 +391,11 @@ class GoogleDriveValidator:
             return findings
 
         return await check_google_user_licenses(
-            self._http, self._cfg, await self._admin_headers(), target_user
+            self._http,
+            self._cfg,
+            await self._admin_headers(),
+            target_user,
+            skip_au_check=skip_au_check,
         )
 
     async def validate_target(
@@ -484,11 +515,18 @@ class GoogleDriveValidator:
         if not resp.ok:
             return [
                 Finding(
-                    code=IssueCode.TARGET_API_ERROR,
+                    code=(
+                        IssueCode.TARGET_THROTTLED
+                        if is_google_quota_error(resp)
+                        else IssueCode.TARGET_API_ERROR
+                    ),
                     severity=Severity.ERROR,
                     side=Side.TARGET_GWS,
                     service="drive",
-                    message=f"Shared Drive lookup failed (HTTP {resp.status}): {resp.body[:200]}",
+                    message=(
+                        f"Shared Drive lookup failed (HTTP {resp.status}): "
+                        f"{format_google_error(resp)}"
+                    ),
                 )
             ]
 
@@ -594,11 +632,18 @@ class GoogleDriveValidator:
         if not resp.ok:
             return [
                 Finding(
-                    code=IssueCode.TARGET_API_ERROR,
+                    code=(
+                        IssueCode.TARGET_THROTTLED
+                        if is_google_quota_error(resp)
+                        else IssueCode.TARGET_API_ERROR
+                    ),
                     severity=Severity.ERROR,
                     side=Side.TARGET_GWS,
                     service="drive",
-                    message=f"Target folder lookup failed (HTTP {resp.status}): {resp.body[:200]}",
+                    message=(
+                        f"Target folder lookup failed (HTTP {resp.status}): "
+                        f"{format_google_error(resp)}"
+                    ),
                 )
             ]
         data = resp.json()

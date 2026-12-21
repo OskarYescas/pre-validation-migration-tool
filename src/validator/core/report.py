@@ -23,6 +23,11 @@ CSV_COLUMNS = [
 ]
 
 
+def _clean_csv_text(text: str) -> str:
+    """Normalizes embedded newlines/tabs to single spaces so Excel displays the full message."""
+    return " ".join(text.split()) if text else ""
+
+
 def write_reports(report: ValidationReport, output_dir: str | Path) -> tuple[Path, Path]:
     """Writes annotated CSV and structured JSON reports into output_dir."""
     out_dir = Path(output_dir)
@@ -47,8 +52,8 @@ def write_reports(report: ValidationReport, output_dir: str | Path) -> tuple[Pat
                     "issue_code": finding.code.value,
                     "source": finding.source,
                     "target": finding.target,
-                    "message": finding.message,
-                    "remediation": finding.remediation,
+                    "message": _clean_csv_text(finding.message),
+                    "remediation": _clean_csv_text(finding.remediation),
                 }
             )
         for row in report.rows:
@@ -84,8 +89,8 @@ def write_reports(report: ValidationReport, output_dir: str | Path) -> tuple[Pat
                             "issue_code": finding.code.value,
                             "source": row.source,
                             "target": row.target,
-                            "message": finding.message,
-                            "remediation": finding.remediation,
+                            "message": _clean_csv_text(finding.message),
+                            "remediation": _clean_csv_text(finding.remediation),
                         }
                     )
 

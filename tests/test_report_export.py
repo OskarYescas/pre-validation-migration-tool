@@ -384,6 +384,91 @@ class ReportExportAndGuidesTests(unittest.TestCase):
         self.assertEqual([c.label for c in overview.cards], ["CSV Pre-Check"])
         self.assertIn("NOT checked yet", "\n".join(overview.takeaways))
 
+    def test_filter_by_service_card_includes_blocked_rows_and_csv_collapses_newlines(self) -> None:
+        r_ok = RowResult(
+            row_number=2,
+            source="https://contoso-my.sharepoint.com/personal/ok_contoso_com",
+            target="ok@example.com",
+        )
+        r_od_fail = RowResult(
+            row_number=3,
+            source="https://contoso-my.sharepoint.com/personal/no_od_contoso_com",
+            target="nood@example.com",
+        )
+        r_od_fail.add(
+            Finding(
+                code=IssueCode.ONEDRIVE_NOT_PROVISIONED,
+                severity=Severity.ERROR,
+                side=Side.SOURCE_MSFT,
+                service="onedrive",
+                message="OneDrive missing",
+            )
+        )
+        r_blocked = RowResult(
+            row_number=4,
+            source="https://contoso-my.sharepoint.com/personal/blocked_contoso_com",
+            target="missing@example.com",
+        )
+        r_blocked.add(
+            Finding(
+                code=IssueCode.TARGET_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="directory",
+                message="Line 1:\n  \"detail\": \"full API error detail preserved\"",
+                remediation="Fix line 1\nFix line 2",
+            )
+        )
+        r_sp_blocked = RowResult(
+            row_number=5,
+            source="https://contoso.sharepoint.com/sites/Finance",
+            target="missing2@example.com",
+        )
+        r_sp_blocked.add(
+            Finding(
+                code=IssueCode.TARGET_USER_NOT_FOUND,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="directory",
+                message="Missing target user",
+            )
+        )
+        report = ValidationReport(
+            workload=Workload.SP_OD,
+            csv_path="sp_od.csv",
+            checked_services=["sharepoint", "onedrive", "drive"],
+            rows=[r_ok, r_od_fail, r_blocked, r_sp_blocked],
+        )
+        report.finish()
+
+        overview = compute_report_overview(report)
+        by_key = {c.key: c for c in overview.cards}
+        self.assertEqual(by_key["drive"].failed, 0)
+        self.assertEqual(by_key["drive"].blocked, 2)
+        self.assertEqual(by_key["onedrive"].failed, 1)
+        self.assertEqual(by_key["onedrive"].blocked, 1)
+
+        # Clicking Google Drive (0 fail, 2 blocked) must show both blocked rows, not 0 rows!
+        drive_filtered = filter_report_rows(report, service="drive")
+        self.assertEqual([r.row_number for r in drive_filtered], [4, 5])
+        # Clicking OneDrive (1 fail, 1 blocked) must show both OneDrive rows and exclude SharePoint row 5.
+        od_filtered = filter_report_rows(report, service="onedrive")
+        self.assertEqual([r.row_number for r in od_filtered], [3, 4])
+
+        # Full export & failures export must collapse embedded newlines so Excel shows the full message.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            full_csv, _ = write_reports(report, out)
+            fail_csv = out / "failures.csv"
+            export_failures_csv(report, fail_csv)
+            for path in (full_csv, fail_csv):
+                with path.open(encoding="utf-8-sig") as fh:
+                    rows_out = list(csv.DictReader(fh))
+                row4 = next(r for r in rows_out if r["row_number"] == "4")
+                self.assertNotIn("\n", row4["message"])
+                self.assertNotIn("\n", row4["remediation"])
+                self.assertIn("full API error detail preserved", row4["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,26 @@ from validator.core.rate_limiter import AdaptiveThrottle, compute_backoff_second
 
 _LOG = logging.getLogger(__name__)
 RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+_QUOTA_403_MARKERS = (
+    "quota exceeded",
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "queries per minute",
+)
+_NON_RETRYABLE_403_MARKERS = (
+    "accessnotconfigured",
+    "has not been used in project",
+)
+
+
+def is_quota_exceeded_403(status: int, body: str) -> bool:
+    """Returns True for Google-style HTTP 403 rate/quota limit responses safe to retry."""
+    if status != 403 or not body:
+        return False
+    lower = body.lower()
+    if any(marker in lower for marker in _NON_RETRYABLE_403_MARKERS):
+        return False
+    return any(marker in lower for marker in _QUOTA_403_MARKERS)
 
 
 @dataclass(slots=True)
@@ -120,13 +140,18 @@ class AiohttpClient:
                 ) as resp:
                     text = await resp.text()
                     resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                    if resp.status == 429:
+                    is_quota_403 = is_quota_exceeded_403(resp.status, text)
+                    if resp.status == 429 or is_quota_403:
                         delay = compute_backoff_seconds(
-                            attempt, resp_headers.get("retry-after")
+                            attempt,
+                            resp_headers.get("retry-after"),
+                            base=2.0 if is_quota_403 else 1.0,
                         )
                         self._throttle.record_429(host, delay)
                         _LOG.warning(
-                            "HTTP 429 from %s (attempt %d/%d, retry_after=%s, backoff=%.2fs)",
+                            "HTTP %d (%s) from %s (attempt %d/%d, retry_after=%s, backoff=%.2fs)",
+                            resp.status,
+                            "quota/rate-limit" if is_quota_403 else "429",
                             host,
                             attempt + 1,
                             retries + 1,

@@ -6,9 +6,13 @@ import asyncio
 import unittest
 
 from fakes import FakeHttpClient, json_response
+from validator.clients.http import HttpResponse, is_quota_exceeded_403
 from validator.core.config import GoogleConfig
 from validator.core.models import IssueCode, Severity
-from validator.workloads.google_common import check_google_user_licenses
+from validator.workloads.google_common import (
+    check_google_user_licenses,
+    format_google_error,
+)
 from validator.workloads.msft_common import escape_odata_string, fetch_graph_pages
 from validator.workloads.sharepoint_onedrive.msft_sp_od import (
     extract_drive_relative_folder_path,
@@ -193,6 +197,66 @@ class SharedHelpersTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0].code, IssueCode.TARGET_API_ERROR)
         self.assertEqual(findings[0].severity, Severity.WARNING)
+
+    def test_google_403_quota_detection_and_clean_single_line_formatting(self) -> None:
+        pretty_quota_json = (
+            '{\n'
+            '  "error": {\n'
+            '    "code": 403,\n'
+            '    "message": "Quota exceeded for quota metric \'Queries\' and limit '
+            '\'Queries per minute per user\' of service \'licensing.googleapis.com\' '
+            'for consumer \'project_number:778123456789\'.",\n'
+            '    "errors": [{"reason": "rateLimitExceeded"}]\n'
+            '  }\n'
+            '}'
+        )
+        quota_resp = HttpResponse(status=403, body=pretty_quota_json)
+        self.assertTrue(is_quota_exceeded_403(403, pretty_quota_json))
+        self.assertFalse(
+            is_quota_exceeded_403(
+                403,
+                '{"error": {"message": "API has not been used in project 123", "errors": [{"reason": "accessNotConfigured"}]}}',
+            )
+        )
+        formatted = format_google_error(quota_resp)
+        self.assertNotIn("\n", formatted)
+        self.assertIn("rateLimitExceeded", formatted)
+        self.assertIn("project_number:778123456789", formatted)
+
+        def quota_handler(method, url, headers, params):
+            return quota_resp
+
+        cfg = GoogleConfig(
+            service_account_json="sa.json",
+            super_admin_email="admin@example.com",
+        )
+        findings = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(quota_handler),
+                cfg,
+                {"Authorization": "Bearer admin-token"},
+                "user@example.com",
+            )
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].code, IssueCode.TARGET_THROTTLED)
+        self.assertEqual(findings[0].severity, Severity.WARNING)
+        self.assertNotIn("\n", findings[0].message)
+        self.assertIn("project_number:778123456789", findings[0].message)
+
+        # skip_au_check=True skips redundant Licensing AU GETs when Admin SDK already flagged archived.
+        client = FakeHttpClient(quota_handler)
+        skipped = asyncio.run(
+            check_google_user_licenses(
+                client,
+                cfg,
+                {"Authorization": "Bearer admin-token"},
+                "archived@example.com",
+                skip_au_check=True,
+            )
+        )
+        self.assertEqual(skipped, [])
+        self.assertEqual(len(client.calls), 0)
 
 
 if __name__ == "__main__":

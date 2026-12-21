@@ -44,6 +44,7 @@ class GoogleUserDirectory:
     by_email: dict[str, dict[str, Any]] = field(default_factory=dict)
     au_sku_by_email: dict[str, str] = field(default_factory=dict)
     licensed_emails_by_product: dict[str, set[str]] = field(default_factory=dict)
+    users_prefetched: bool = True
     au_prefetched: bool = False
     user_count: int = 0
 
@@ -252,9 +253,32 @@ async def prefetch_google_directory(
             if isinstance(alias, str) and alias.strip():
                 users_by_email.setdefault(alias.strip().lower(), user)
 
-    directory = GoogleUserDirectory(by_email=users_by_email, user_count=len(fetched_users))
+    directory = GoogleUserDirectory(
+        by_email=users_by_email, users_prefetched=True, user_count=len(fetched_users)
+    )
+    await _populate_google_licenses(
+        directory,
+        http,
+        config,
+        get_admin_headers,
+        customer=customer,
+        cancel_event=cancel_event,
+        max_pages=max_pages,
+    )
+    return directory
 
-    # Fetch Archived User (101034) and required Workspace product assignments in parallel.
+
+async def _populate_google_licenses(
+    directory: GoogleUserDirectory,
+    http: HttpClient,
+    config: GoogleConfig,
+    get_admin_headers: Callable[[], Awaitable[dict[str, str]]],
+    *,
+    customer: str,
+    cancel_event: asyncio.Event | None = None,
+    max_pages: int = BULK_USER_MAX_PAGES,
+) -> None:
+    """Populates Archived User (101034) and required product license maps via listForProduct."""
     license_tasks: list[tuple[str, Awaitable[dict[str, str] | None]]] = []
     if config.archived_user_sku_ids:
         license_tasks.append(
@@ -288,20 +312,53 @@ async def prefetch_google_directory(
             )
         )
 
-    if license_tasks:
-        results = await asyncio.gather(*(task for _, task in license_tasks))
-        for (pid, _), mapping in zip(license_tasks, results, strict=True):
-            if mapping is None:
-                continue
-            if pid == ARCHIVED_USER_PRODUCT_ID:
-                directory.au_sku_by_email = mapping
-                directory.au_prefetched = True
-            elif ":" in pid:
-                expected_sku = pid.split(":", 1)[1].strip()
-                directory.licensed_emails_by_product[pid] = {
-                    uid for uid, sku in mapping.items() if sku == expected_sku
-                }
-            else:
-                directory.licensed_emails_by_product[pid] = set(mapping.keys())
+    if not license_tasks:
+        return
 
+    results = await asyncio.gather(*(task for _, task in license_tasks))
+    for (pid, _), mapping in zip(license_tasks, results, strict=True):
+        if mapping is None:
+            continue
+        if pid == ARCHIVED_USER_PRODUCT_ID:
+            directory.au_sku_by_email = mapping
+            directory.au_prefetched = True
+        elif ":" in pid:
+            expected_sku = pid.split(":", 1)[1].strip()
+            directory.licensed_emails_by_product[pid] = {
+                uid for uid, sku in mapping.items() if sku == expected_sku
+            }
+        else:
+            directory.licensed_emails_by_product[pid] = set(mapping.keys())
+
+
+async def prefetch_google_licenses(
+    http: HttpClient,
+    config: GoogleConfig,
+    get_admin_headers: Callable[[], Awaitable[dict[str, str]]],
+    *,
+    cancel_event: asyncio.Event | None = None,
+    max_pages: int = 50,
+) -> GoogleUserDirectory | None:
+    """Standalone bulk fetch of Google Archived User (101034) / required licenses without users.list.
+
+    Used on very large tenants where `admin/directory/v1/users` exceeds the wave page budget so
+    runs still avoid exhausting Enterprise License Manager's low per-user QPM quota.
+    """
+    if not config.archived_user_sku_ids and not config.required_workspace_product_ids:
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    customer = config.customer_id or "my_customer"
+    directory = GoogleUserDirectory(users_prefetched=False, user_count=0)
+    await _populate_google_licenses(
+        directory,
+        http,
+        config,
+        get_admin_headers,
+        customer=customer,
+        cancel_event=cancel_event,
+        max_pages=max_pages,
+    )
+    if not directory.au_prefetched and not directory.licensed_emails_by_product:
+        return None
     return directory

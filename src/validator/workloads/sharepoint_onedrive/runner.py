@@ -42,6 +42,7 @@ from validator.workloads.prefetch import (
     MsftUserDirectory,
     compute_prefetch_page_budget,
     prefetch_google_directory,
+    prefetch_google_licenses,
     prefetch_msft_users,
 )
 from validator.workloads.sharepoint_onedrive.google_drive import GoogleDriveValidator
@@ -428,13 +429,46 @@ async def run_sp_od_validation(
             if should_prefetch_google
             else asyncio.sleep(0, result=None),
         )
+        # On massive Google tenants where users.list exceeds the wave page budget, still bulk-fetch
+        # Archived User (101034) licenses so the run avoids exhausting Licensing API's low QPM quota.
+        if (
+            should_prefetch_google
+            and google_dir is None
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            if on_progress is not None:
+                on_progress(
+                    ValidationProgress(
+                        total=total_rows,
+                        completed=completed,
+                        passed=passed,
+                        warned=warned,
+                        failed=failed,
+                        status_message="Loading Google Archived User licenses...",
+                    )
+                )
+            google_dir = await prefetch_google_licenses(
+                http,
+                config.google,
+                _get_google_admin_headers,
+                cancel_event=cancel_event,
+                max_pages=max(50, google_budget),
+            )
         _LOG.info(
             "SP/OD prefetch finished in %.2fs (msft_budget=%d google_budget=%d): msft=%s google=%s",
             time.monotonic() - pf_t0,
             msft_budget,
             google_budget,
             f"{msft_dir.user_count} users" if msft_dir is not None else "fallback/skipped",
-            f"{google_dir.user_count} users" if google_dir is not None else "fallback/skipped",
+            (
+                f"{google_dir.user_count} users (au_prefetched={google_dir.au_prefetched})"
+                if google_dir is not None and google_dir.users_prefetched
+                else (
+                    f"licenses-only (au_prefetched={google_dir.au_prefetched})"
+                    if google_dir is not None
+                    else "fallback/skipped"
+                )
+            ),
         )
     msft_validator = MsftSpOdValidator(
         http,

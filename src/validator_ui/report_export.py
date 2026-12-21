@@ -152,6 +152,20 @@ def _row_blocked_before_probes(row: RowResult) -> bool:
     )
 
 
+def _row_in_sp_od_scope(row: RowResult, svc: str) -> bool:
+    src_lower = row.source.lower()
+    is_onedrive = (
+        "-my.sharepoint." in src_lower
+        or "/personal/" in src_lower
+        or "://" not in row.source
+    )
+    return is_onedrive if svc == "onedrive" else not is_onedrive
+
+
+def _clean_csv_text(text: str) -> str:
+    return " ".join(text.split()) if text else ""
+
+
 def compute_report_overview(report: ValidationReport) -> ReportOverview:
     """Computes per-data-type readiness cards and human-readable key takeaways."""
     rows = report.rows
@@ -229,22 +243,7 @@ def compute_report_overview(report: ValidationReport) -> ReportOverview:
         svc_rows = rows
         # For SharePoint vs OneDrive, scope each card's denominator to rows of that source type.
         if report.workload == Workload.SP_OD and svc in {"sharepoint", "onedrive"}:
-            if svc == "onedrive":
-                svc_rows = [
-                    r
-                    for r in rows
-                    if "-my.sharepoint." in r.source.lower()
-                    or "/personal/" in r.source.lower()
-                    or "://" not in r.source
-                ]
-            else:
-                svc_rows = [
-                    r
-                    for r in rows
-                    if "://" in r.source
-                    and "-my.sharepoint." not in r.source.lower()
-                    and "/personal/" not in r.source.lower()
-                ]
+            svc_rows = [r for r in rows if _row_in_sp_od_scope(r, svc)]
             if not svc_rows:
                 continue
 
@@ -362,8 +361,17 @@ def filter_report_rows(
             if svc == "accounts":
                 if not any(_is_account_finding(f) for f in row.findings):
                     continue
-            elif not any(f.service.lower() == svc for f in row.findings):
-                continue
+            else:
+                if (
+                    report.workload == Workload.SP_OD
+                    and svc in {"sharepoint", "onedrive"}
+                    and not _row_in_sp_od_scope(row, svc)
+                ):
+                    continue
+                has_direct = any(f.service.lower() == svc for f in row.findings)
+                is_blocked = row.status != "SKIPPED" and _row_blocked_before_probes(row)
+                if not (has_direct or is_blocked):
+                    continue
         if q:
             haystack = " ".join(
                 [
@@ -404,8 +412,8 @@ def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
                         "issue_code": finding.code.value,
                         "source": finding.source,
                         "target": finding.target,
-                        "message": finding.message,
-                        "remediation": finding.remediation,
+                        "message": _clean_csv_text(finding.message),
+                        "remediation": _clean_csv_text(finding.remediation),
                     }
                 )
                 count += 1
@@ -423,8 +431,8 @@ def export_failures_csv(report: ValidationReport, dest_path: str | Path) -> int:
                         "issue_code": finding.code.value,
                         "source": row.source,
                         "target": row.target,
-                        "message": finding.message,
-                        "remediation": finding.remediation,
+                        "message": _clean_csv_text(finding.message),
+                        "remediation": _clean_csv_text(finding.remediation),
                     }
                 )
                 count += 1

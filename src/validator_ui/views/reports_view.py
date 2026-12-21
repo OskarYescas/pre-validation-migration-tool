@@ -454,7 +454,11 @@ class ReportsView(ctk.CTkFrame):
             self._service_filter.set("All Data Types")
         else:
             self._service_filter_key = key
-            self._service_filter.set(SERVICE_LABELS.get(key, key.title()))
+            card_label = next(
+                (c.label for c in self._overview_cards if c.key == key),
+                SERVICE_LABELS.get(key, key.title()),
+            )
+            self._service_filter.set(card_label)
         self._render_overview_cards()
         self._refresh_table()
 
@@ -692,7 +696,7 @@ class ReportsView(ctk.CTkFrame):
             sides = ", ".join(sorted({f.side.value for f in rr.findings})) if rr.findings else "—"
             codes = ", ".join(f.code.value for f in rr.findings) if rr.findings else "—"
             if rr.findings:
-                summary_msg = rr.findings[0].message
+                summary_msg = " ".join(rr.findings[0].message.split())
             elif rr.status == "SKIPPED":
                 summary_msg = "Not checked (run cancelled before reaching this row)"
             else:

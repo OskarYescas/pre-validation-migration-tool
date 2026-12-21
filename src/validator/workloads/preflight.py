@@ -20,6 +20,7 @@ from validator.auth.msft_graph import (
 from validator.clients.http import HttpClient
 from validator.core.config import AppConfig
 from validator.core.models import Finding, IssueCode, Severity, Side, ValidationReport, Workload
+from validator.workloads.google_common import format_google_error
 
 
 async def _find_rejected_dwd_scopes(
@@ -124,7 +125,7 @@ async def run_preflight(
                     severity=Severity.ERROR,
                     side=Side.CONNECTION,
                     service="msft_graph",
-                    message=f"Graph /organization probe returned HTTP {resp.status}: {resp.body[:300]}",
+                    message=f"Graph /organization probe returned HTTP {resp.status}: {' '.join(resp.body.split())[:300]}",
                     remediation="Verify Directory.Read.All consent and network egress.",
                 )
             )
@@ -147,7 +148,7 @@ async def run_preflight(
                     severity=Severity.ERROR,
                     side=Side.CONNECTION,
                     service="google_admin_sdk",
-                    message=f"Admin SDK Directory probe returned 403: {resp.body[:300]}",
+                    message=f"Admin SDK Directory probe returned 403: {format_google_error(resp)}",
                     remediation="Enable Admin SDK API in GCP and authorize admin scopes in DWD.",
                 )
             )
@@ -158,7 +159,7 @@ async def run_preflight(
                     severity=Severity.ERROR,
                     side=Side.CONNECTION,
                     service="google_admin_sdk",
-                    message=f"Admin SDK probe returned HTTP {resp.status}: {resp.body[:300]}",
+                    message=f"Admin SDK probe returned HTTP {resp.status}: {format_google_error(resp)}",
                 )
             )
         else:

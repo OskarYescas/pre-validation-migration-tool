@@ -1241,6 +1241,156 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lic_errs), 1)
         self.assertEqual(lic_errs[0].code, IssueCode.API_NOT_ENABLED)
 
+    async def test_sp_od_large_tenant_falls_back_to_license_only_prefetch_without_per_user_licensing(
+        self,
+    ) -> None:
+        # Simulates a huge Google tenant (>20 pages of users.list) with a 30-row OneDrive wave:
+        # users.list hits page budget -> falls back to per-user Admin SDK users.get,
+        # while Archived User (101034) licenses STILL bulk-prefetch via listForProduct
+        # so zero per-user licenseAssignments.get calls are made!
+        per_user_lic_calls = 0
+        bulk_lic_calls = 0
+        csv_lines = ["Source SharePoint URL,Target GUser"]
+        for i in range(30):
+            csv_lines.append(
+                f"https://contoso-my.sharepoint.com/personal/u{i}_contoso_com,u{i}@g.com"
+            )
+
+        def handler(method, url, headers, params, json_body=None):
+            nonlocal per_user_lic_calls, bulk_lic_calls
+            if method == "POST" and url.endswith("/$batch"):
+                responses = []
+                for req in (json_body or {}).get("requests") or []:
+                    rid = str(req["id"])
+                    rurl = str(req["url"])
+                    if "/drive" in rurl:
+                        responses.append(
+                            {"id": rid, "status": 200, "headers": {}, "body": {"id": f"d-{rid}", "quota": {"state": "normal"}}}
+                        )
+                    else:
+                        responses.append(
+                            {"id": rid, "status": 200, "headers": {}, "body": {"id": f"s-{rid}"}}
+                        )
+                return json_response(200, {"responses": responses})
+            if url == "https://admin.googleapis.com/admin/directory/v1/users":
+                # Always return nextPageToken so users.list exceeds the 20-page wave budget.
+                page_tok = (params or {}).get("pageToken", "0")
+                next_idx = int(page_tok) + 1
+                return json_response(
+                    200,
+                    {
+                        "users": [{"primaryEmail": f"other{next_idx}@g.com"}],
+                        "nextPageToken": str(next_idx),
+                    },
+                )
+            if url.startswith("https://admin.googleapis.com/admin/directory/v1/users/"):
+                email = url.rsplit("/", 1)[-1].replace("%40", "@")
+                return json_response(
+                    200,
+                    {
+                        "primaryEmail": email,
+                        "suspended": False,
+                        "archived": False,
+                        "orgUnitPath": "/",
+                    },
+                )
+            if url.endswith("/product/101034/users"):
+                bulk_lic_calls += 1
+                return json_response(
+                    200,
+                    {"items": [{"userId": "u5@g.com", "skuId": "1010340001"}]},
+                )
+            if "licensing.googleapis.com" in url:
+                per_user_lic_calls += 1
+                return json_response(404, {})
+            return json_response(200, {"files": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "od30.csv"
+            csv_path.write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s"),
+                google=GoogleConfig(
+                    service_account_json="sa.json",
+                    super_admin_email="admin@g.com",
+                    bulk_prefetch_threshold=25,
+                    deep_probe_mode="per_ou",
+                ),
+            )
+            report = await run_sp_od_validation(
+                csv_path,
+                cfg,
+                FakeHttpClient(handler),  # type: ignore[arg-type]
+                FakeMsftAuth(),
+                FakeGoogleAuth(),
+                deep_probe_mode="per_ou",
+            )
+
+        self.assertEqual(len(report.rows), 30)
+        self.assertEqual(bulk_lic_calls, 1)
+        self.assertEqual(per_user_lic_calls, 0)
+        # Row for u5@g.com was caught as Archived User from the bulk license prefetch!
+        u5_row = next(r for r in report.rows if r.target == "u5@g.com")
+        self.assertEqual(u5_row.status, "FAIL")
+        self.assertEqual([f.code for f in u5_row.findings], [IssueCode.TARGET_USER_ARCHIVED])
+        self.assertEqual(sum(1 for r in report.rows if r.status == "PASS"), 29)
+
+    async def test_aiohttp_client_retries_google_403_quota_exceeded_but_not_api_disabled(
+        self,
+    ) -> None:
+        from validator.clients.http import AiohttpClient
+
+        attempts = 0
+        quota_body = '{"error": {"code": 403, "message": "Quota exceeded for quota metric \'Queries\'", "errors": [{"reason": "rateLimitExceeded"}]}}'
+        disabled_body = '{"error": {"code": 403, "message": "API has not been used in project 123", "errors": [{"reason": "accessNotConfigured"}]}}'
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str) -> None:
+                self.status = status
+                self._body = body
+                self.headers: dict[str, str] = {}
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self) -> _FakeResp:  # noqa: PYI034
+                return self
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+        class _FakeSession:
+            def __init__(self, mode: str) -> None:
+                self._mode = mode
+
+            def request(self, *args: Any, **kwargs: Any) -> _FakeResp:
+                nonlocal attempts
+                attempts += 1
+                if self._mode == "quota":
+                    if attempts == 1:
+                        return _FakeResp(403, quota_body)
+                    return _FakeResp(200, '{"skuId": "1010340001"}')
+                return _FakeResp(403, disabled_body)
+
+        client = AiohttpClient(max_retries=2)
+        client._session = _FakeSession("quota")
+        with mock.patch("validator.clients.http.asyncio.sleep", new=mock.AsyncMock()):
+            resp = await client.request(
+                "GET", "https://licensing.googleapis.com/apps/licensing/v1/product/101034/sku/1010340001/user/a@g.com"
+            )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(attempts, 2)
+
+        # accessNotConfigured 403 must NOT retry.
+        attempts = 0
+        client._session = _FakeSession("disabled")
+        with mock.patch("validator.clients.http.asyncio.sleep", new=mock.AsyncMock()):
+            resp2 = await client.request(
+                "GET", "https://licensing.googleapis.com/apps/licensing/v1/product/101034/sku/1010340001/user/a@g.com"
+            )
+        self.assertEqual(resp2.status, 403)
+        self.assertEqual(attempts, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

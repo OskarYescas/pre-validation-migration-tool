@@ -38,6 +38,7 @@ from validator.workloads.prefetch import (
     MsftUserDirectory,
     compute_prefetch_page_budget,
     prefetch_google_directory,
+    prefetch_google_licenses,
     prefetch_msft_users,
 )
 
@@ -304,12 +305,45 @@ async def run_mcct_validation(
             else asyncio.sleep(0, result=None),
         ]
         msft_dir, google_dir = await asyncio.gather(*prefetch_tasks)
+        # On massive Google tenants where users.list exceeds the wave page budget, still bulk-fetch
+        # Archived User (101034) licenses so the run avoids exhausting Licensing API's low QPM quota.
+        if (
+            should_prefetch_google
+            and google_dir is None
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            if on_progress is not None:
+                on_progress(
+                    ValidationProgress(
+                        total=total_rows,
+                        completed=completed,
+                        passed=passed,
+                        warned=warned,
+                        failed=failed,
+                        status_message="Loading Google Archived User licenses...",
+                    )
+                )
+            google_dir = await prefetch_google_licenses(
+                http,
+                config.google,
+                _get_google_admin_headers,
+                cancel_event=cancel_event,
+                max_pages=max(50, google_budget),
+            )
         _LOG.info(
             "MCCT prefetch finished in %.2fs (budget=%d pages): msft=%s google=%s",
             time.monotonic() - pf_t0,
             google_budget,
             f"{msft_dir.user_count} users" if msft_dir is not None else "fallback/skipped",
-            f"{google_dir.user_count} users" if google_dir is not None else "fallback/skipped",
+            (
+                f"{google_dir.user_count} users (au_prefetched={google_dir.au_prefetched})"
+                if google_dir is not None and google_dir.users_prefetched
+                else (
+                    f"licenses-only (au_prefetched={google_dir.au_prefetched})"
+                    if google_dir is not None
+                    else "fallback/skipped"
+                )
+            ),
         )
     msft_validator = MsftExchangeValidator(
         http,
