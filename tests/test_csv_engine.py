@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 
 from validator.core.csv_engine import (
+    detect_sp_library_or_view_url,
+    extract_google_drive_id,
     is_valid_email,
     is_valid_shared_drive_id,
     normalize_sp_url,
@@ -136,6 +138,119 @@ class CsvEngineTests(unittest.TestCase):
         self.assertTrue(norm.is_onedrive)
         self.assertEqual(norm.host, "contoso-my.sharepoint.com")
         self.assertEqual(norm.folder_path, "/personal/alice_contoso_com/Documents/A")
+
+    def test_extract_google_drive_id_supports_all_folder_and_shared_drive_urls(self) -> None:
+        # Raw IDs and 'root' pass through untouched.
+        self.assertEqual(extract_google_drive_id("0ABcDeFgHiJkLmNoP"), ("0ABcDeFgHiJkLmNoP", ""))
+        self.assertEqual(extract_google_drive_id("AABc25J3DzFb"), ("AABc25J3DzFb", ""))
+        self.assertEqual(extract_google_drive_id("root"), ("root", ""))
+        self.assertEqual(extract_google_drive_id(""), ("", ""))
+
+        # Standard /drive/folders, /drive/u/N/folders, /a/<domain>/drive/folders, /mobile/folders, /open?id=, /folderview?id=.
+        valid_urls = [
+            ("https://drive.google.com/drive/folders/0ABcDeFgHiJkLmNoP", "0ABcDeFgHiJkLmNoP"),
+            (
+                "https://drive.google.com/drive/u/0/folders/1AbC_dEf-GhIjKlMnOp?usp=sharing",
+                "1AbC_dEf-GhIjKlMnOp",
+            ),
+            (
+                "https://drive.google.com/a/example.com/drive/u/2/folders/0ABcDeFgHiJkLmNoP/",
+                "0ABcDeFgHiJkLmNoP",
+            ),
+            (
+                "https://drive.google.com/drive/mobile/folders/1AbC_dEf-GhIjKlMnOp",
+                "1AbC_dEf-GhIjKlMnOp",
+            ),
+            ("https://drive.google.com/open?id=1AbC_dEf-GhIjKlMnOp", "1AbC_dEf-GhIjKlMnOp"),
+            ("https://drive.google.com/folderview?id=0ABcDeFgHiJkLmNoP", "0ABcDeFgHiJkLmNoP"),
+            ("drive.google.com/drive/folders/0ABcDeFgHiJkLmNoP", "0ABcDeFgHiJkLmNoP"),
+        ]
+        for url, expected_id in valid_urls:
+            extracted, err = extract_google_drive_id(url)
+            self.assertEqual(extracted, expected_id, f"Failed for {url}: {err}")
+            self.assertEqual(err, "")
+
+        # Reject file URLs, generic Drive landing pages, and non-Drive URLs.
+        invalid_urls = [
+            "https://drive.google.com/file/d/1AbC_dEf-GhIjKlMnOp/view",
+            "https://drive.google.com/drive/my-drive",
+            "https://drive.google.com/drive/shared-drives",
+            "https://docs.google.com/document/d/1AbC_dEf-GhIjKlMnOp/edit",
+            "https://example.com/drive/folders/0ABcDeFgHiJkLmNoP",
+        ]
+        for url in invalid_urls:
+            extracted, err = extract_google_drive_id(url)
+            self.assertIsNone(extracted, f"Should reject {url}")
+            self.assertTrue(err)
+
+    def test_sp_od_offline_accepts_google_drive_urls_and_rejects_file_or_bad_urls(self) -> None:
+        p = self._write_temp(
+            "sp_drive_urls.csv",
+            "Source SharePoint URL,Target GUser,Target Drive FolderID\n"
+            "https://contoso.sharepoint.com/sites/Eng,mig@example.com,https://drive.google.com/drive/folders/0ABcDeFgHiJkLmNoP\n"
+            "https://contoso.sharepoint.com/sites/Sales,alice@example.com,https://drive.google.com/drive/u/0/folders/1AbC_dEf-GhIjKlMnOp?usp=sharing\n"
+            "https://contoso.sharepoint.com/sites/Bad1,bob@example.com,https://drive.google.com/file/d/1AbC_dEf-GhIjKlMnOp/view\n"
+            "https://contoso.sharepoint.com/sites/Bad2,carol@example.com,https://drive.google.com/drive/my-drive\n",
+        )
+        report, _ = validate_sp_od_csv_offline(p)
+        self.assertEqual(report.rows[0].status, "PASS")
+        self.assertEqual(report.rows[0].target, "0ABcDeFgHiJkLmNoP")
+        self.assertEqual(report.rows[1].status, "PASS")
+        self.assertEqual(report.rows[1].target, "1AbC_dEf-GhIjKlMnOp")
+        self.assertIn(IssueCode.INVALID_DESTINATION_ID, {f.code for f in report.rows[2].findings})
+        self.assertIn(IssueCode.INVALID_DESTINATION_ID, {f.code for f in report.rows[3].findings})
+
+    def test_offline_warns_on_sp_library_or_view_urls_without_false_positives_on_subsites(
+        self,
+    ) -> None:
+        # Obvious library/list/view URLs should be detected cleanly.
+        for raw_url, expected_site in (
+            (
+                "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+                "https://contoso.sharepoint.com/sites/Eng",
+            ),
+            (
+                "https://contoso.sharepoint.com/sites/Eng/CustomLib/Forms/AllItems.aspx",
+                "https://contoso.sharepoint.com/sites/Eng",
+            ),
+            (
+                "https://contoso.sharepoint.com/sites/Eng/Lists/Projects/AllItems.aspx",
+                "https://contoso.sharepoint.com/sites/Eng",
+            ),
+            (
+                "https://contoso-my.sharepoint.com/personal/alice_contoso_com/Documents/Forms/AllItems.aspx",
+                "https://contoso-my.sharepoint.com/personal/alice_contoso_com",
+            ),
+        ):
+            norm = normalize_sp_url(raw_url)
+            assert norm is not None
+            hit = detect_sp_library_or_view_url(norm)
+            self.assertIsNotNone(hit, f"Expected library/view warning for {raw_url}")
+            assert hit is not None
+            self.assertEqual(hit[0], expected_site)
+
+        # Site roots, OneDrive roots, and normal subsites must NOT trigger false offline warnings.
+        for clean_url in (
+            "https://contoso.sharepoint.com/sites/Eng",
+            "https://contoso.sharepoint.com/sites/Eng/SubsiteA",
+            "https://contoso-my.sharepoint.com/personal/alice_contoso_com",
+        ):
+            norm = normalize_sp_url(clean_url)
+            assert norm is not None
+            self.assertIsNone(detect_sp_library_or_view_url(norm))
+
+        p = self._write_temp(
+            "sp_lib_warn.csv",
+            "Source SharePoint URL,Target GUser\n"
+            "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents/Forms/AllItems.aspx,alice@example.com\n"
+            "https://contoso.sharepoint.com/sites/Sales/SubsiteA,bob@example.com\n",
+        )
+        report, _ = validate_sp_od_csv_offline(p)
+        self.assertEqual(report.rows[0].status, "WARN")
+        self.assertEqual(
+            [f.code for f in report.rows[0].findings], [IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN]
+        )
+        self.assertEqual(report.rows[1].status, "PASS")
 
 
 if __name__ == "__main__":

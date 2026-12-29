@@ -25,6 +25,21 @@ SITE_SELECT_FIELDS = "id,name,displayName,webUrl,isPersonalSite,siteCollection"
 DRIVE_SELECT_FIELDS = "id,name,driveType,webUrl,quota"
 
 
+def _extract_quota_used_bytes(drive_payload: dict[str, Any]) -> int | None:
+    """Safely extracts Microsoft Graph drive.quota.used in bytes when present."""
+    quota = drive_payload.get("quota")
+    if not isinstance(quota, dict):
+        return None
+    raw_used = quota.get("used")
+    if raw_used is None or isinstance(raw_used, bool):
+        return None
+    try:
+        used = int(raw_used)
+    except (TypeError, ValueError):
+        return None
+    return used if used >= 0 else None
+
+
 def _drive_matches_library(drive: dict[str, Any], library_name: str) -> bool:
     target = library_name.strip().lower()
     if str(drive.get("name", "")).strip().lower() == target:
@@ -207,7 +222,12 @@ class MsftSpOdValidator:
             if req_id in key_by_req_id
         }
 
-    async def validate_onedrive_account(self, user_email: str) -> list[Finding]:
+    async def validate_onedrive_account(
+        self,
+        user_email: str,
+        *,
+        metrics: dict[str, int] | None = None,
+    ) -> list[Finding]:
         """Validates a OneDrive for Business account given user email / UPN."""
         findings: list[Finding] = []
         headers = await self._headers()
@@ -340,7 +360,12 @@ class MsftSpOdValidator:
                 )
             )
         else:
-            quota = (drive_resp.json().get("quota") or {})
+            drive_payload = drive_resp.json()
+            if metrics is not None:
+                used_bytes = _extract_quota_used_bytes(drive_payload)
+                if used_bytes is not None:
+                    metrics["source_used_bytes"] = used_bytes
+            quota = drive_payload.get("quota") or {}
             state = str(quota.get("state", "")).lower()
             if state in {"locked", "readonly"}:
                 findings.append(
@@ -354,6 +379,103 @@ class MsftSpOdValidator:
                 )
         return findings
 
+    async def _detect_library_url_on_parent_site(
+        self, url_info: NormalizedSpUrl
+    ) -> Finding | None:
+        """When a deeper URL returns 404, checks whether the parent site exists and owns that library/list."""
+        norm_path = url_info.path.rstrip("/") or "/"
+        norm_coll = url_info.collection_path.rstrip("/") or "/"
+        if norm_path == norm_coll:
+            return None
+
+        coll_segs = [s for s in norm_coll.split("/") if s]
+        path_segs = [s for s in norm_path.split("/") if s]
+        if len(path_segs) <= len(coll_segs):
+            return None
+
+        tail_segs = path_segs[len(coll_segs) :]
+        first_seg = tail_segs[0]
+        encoded_coll = quote(norm_coll, safe="/")
+        parent_endpoint = (
+            f"{self._base_url}/sites/{url_info.host}:{encoded_coll}"
+            if norm_coll != "/"
+            else f"{self._base_url}/sites/{url_info.host}"
+        )
+        parent_resp = await self._http.request(
+            "GET",
+            parent_endpoint,
+            headers=await self._headers(),
+            params={"$select": SITE_SELECT_FIELDS},
+        )
+        if not parent_resp.ok:
+            return None
+
+        parent_site = parent_resp.json()
+        parent_id = str(parent_site.get("id", "")).strip()
+        suggested_site_url = f"https://{url_info.host}{'' if norm_coll == '/' else norm_coll}"
+        service = "onedrive" if url_info.is_onedrive else "sharepoint"
+
+        if first_seg.lower() == "lists":
+            list_hint = tail_segs[1] if len(tail_segs) > 1 else ""
+            list_note = f" '{list_hint}'" if list_hint else ""
+            return Finding(
+                code=IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN,
+                severity=Severity.WARNING,
+                side=Side.SOURCE_MSFT,
+                service=service,
+                message=(
+                    f"Parent site '{suggested_site_url}' exists, but '{url_info.normalized}' "
+                    f"points to a SharePoint List{list_note} URL instead of the site root."
+                ),
+                remediation=(
+                    f"Verify the URL: use '{suggested_site_url}' in Source SharePoint URL"
+                    + (f" and '{list_hint}' in Source SPList." if list_hint else ".")
+                ),
+            )
+
+        if not parent_id:
+            return None
+
+        drives, _ = await fetch_graph_pages(
+            self._http,
+            f"{self._base_url}/sites/{quote(parent_id, safe='')}/drives",
+            headers=await self._headers(),
+            get_headers=self._headers,
+            params={"$select": "id,name,driveType,webUrl"},
+        )
+        if not drives:
+            return None
+
+        matched = next((d for d in drives if _drive_matches_library(d, first_seg)), None)
+        if matched is None and first_seg.lower() in {"shared documents", "documents"}:
+            matched = next(
+                (
+                    d
+                    for d in drives
+                    if _drive_matches_library(d, "Documents")
+                    or _drive_matches_library(d, "Shared Documents")
+                ),
+                None,
+            )
+        if matched is None:
+            return None
+
+        lib_name = str(matched.get("name") or first_seg).strip()
+        return Finding(
+            code=IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN,
+            severity=Severity.WARNING,
+            side=Side.SOURCE_MSFT,
+            service=service,
+            message=(
+                f"Parent site '{suggested_site_url}' exists and contains Document Library "
+                f"'{lib_name}', but a library/view URL was pasted directly in Source SharePoint URL."
+            ),
+            remediation=(
+                f"Verify the URL: use '{suggested_site_url}' in Source SharePoint URL and "
+                f"put '{lib_name}' in Source SPLibrary (or omit the library path to validate the site)."
+            ),
+        )
+
     async def validate_site(
         self,
         url_info: NormalizedSpUrl,
@@ -364,6 +486,8 @@ class MsftSpOdValidator:
         source_folder_path: str = "",
         prefetched_site_resp: HttpResponse | None = None,
         prefetched_drive_resp: HttpResponse | None = None,
+        check_default_drive_quota: bool = False,
+        metrics: dict[str, int] | None = None,
     ) -> list[Finding]:
         """Validates a SharePoint site (or OneDrive personal URL) and optional library/list/folder."""
         findings: list[Finding] = []
@@ -383,6 +507,10 @@ class MsftSpOdValidator:
                 params={"$select": SITE_SELECT_FIELDS},
             )
         if site_resp.status == 404:
+            lib_warning = await self._detect_library_url_on_parent_site(url_info)
+            if lib_warning is not None:
+                findings.append(lib_warning)
+                return findings
             code = (
                 IssueCode.ONEDRIVE_NOT_PROVISIONED
                 if url_info.is_onedrive
@@ -454,10 +582,13 @@ class MsftSpOdValidator:
                         expected_library,
                         effective_folder,
                         site_path=url_info.path,
+                        metrics=metrics,
                     )
                 )
-            elif effective_folder or (
-                url_info.is_onedrive and self._sp.validate_onedrive_provisioning
+            elif (
+                effective_folder
+                or (url_info.is_onedrive and self._sp.validate_onedrive_provisioning)
+                or check_default_drive_quota
             ):
                 findings.extend(
                     await self._check_default_drive_and_folder(
@@ -466,6 +597,7 @@ class MsftSpOdValidator:
                         site_path=url_info.path,
                         is_onedrive=url_info.is_onedrive,
                         prefetched_drive_resp=prefetched_drive_resp,
+                        metrics=metrics,
                     )
                 )
             if expected_list:
@@ -481,6 +613,7 @@ class MsftSpOdValidator:
         site_path: str = "",
         is_onedrive: bool = False,
         prefetched_drive_resp: HttpResponse | None = None,
+        metrics: dict[str, int] | None = None,
     ) -> list[Finding]:
         """Checks the site/OneDrive default drive (provisioning/quota) and optional folder path."""
         findings: list[Finding] = []
@@ -544,6 +677,10 @@ class MsftSpOdValidator:
             return findings
 
         drive = drive_resp.json()
+        if metrics is not None and not folder_path:
+            used_bytes = _extract_quota_used_bytes(drive)
+            if used_bytes is not None:
+                metrics["source_used_bytes"] = used_bytes
         quota = drive.get("quota") or {}
         state = str(quota.get("state", "")).lower()
         if state in {"locked", "readonly"}:
@@ -629,6 +766,7 @@ class MsftSpOdValidator:
         folder_path: str,
         *,
         site_path: str = "",
+        metrics: dict[str, int] | None = None,
     ) -> list[Finding]:
         findings: list[Finding] = []
         drives, resp = await fetch_graph_pages(
@@ -636,7 +774,7 @@ class MsftSpOdValidator:
             f"{self._base_url}/sites/{quote(site_id, safe='')}/drives",
             headers=await self._headers(),
             get_headers=self._headers,
-            params={"$select": "id,name,driveType,webUrl"},
+            params={"$select": "id,name,driveType,webUrl,quota"},
         )
         if drives is None:
             findings.append(
@@ -665,6 +803,11 @@ class MsftSpOdValidator:
                 )
             )
             return findings
+
+        if metrics is not None and not folder_path:
+            used_bytes = _extract_quota_used_bytes(match)
+            if used_bytes is not None:
+                metrics["source_used_bytes"] = used_bytes
 
         if folder_path:
             drive_id = quote(str(match.get("id", "")), safe="")

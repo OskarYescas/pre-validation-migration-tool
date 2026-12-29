@@ -71,6 +71,7 @@ class McctConfig:
 class SpOdConfig:
     check_target_permissions: bool = True
     validate_onedrive_provisioning: bool = True
+    check_target_storage_quota: bool = True
 
 
 @dataclass(slots=True)
@@ -142,6 +143,9 @@ class AppConfig:
             check_target_permissions=bool(sp_raw.get("check_target_permissions", True)),
             validate_onedrive_provisioning=bool(
                 sp_raw.get("validate_onedrive_provisioning", True)
+            ),
+            check_target_storage_quota=bool(
+                sp_raw.get("check_target_storage_quota", True)
             ),
         )
         return cls(msft=msft, google=google, mcct=mcct, sp_od=sp_od)

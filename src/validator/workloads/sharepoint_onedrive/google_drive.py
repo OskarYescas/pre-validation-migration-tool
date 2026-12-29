@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
@@ -32,6 +33,155 @@ OU_CACHEABLE_CODES = frozenset(
         IssueCode.DWD_NOT_PROPAGATED,
     }
 )
+STORAGE_QUOTA_WARN_RATIO = 0.90
+_GIB = 1024**3
+
+
+@dataclass(frozen=True, slots=True)
+class DriveStorageQuota:
+    """Target Google Drive storageQuota returned by Drive API v3 about.get."""
+
+    limit_bytes: int | None
+    usage_bytes: int
+    usage_in_drive_bytes: int = 0
+    usage_in_trash_bytes: int = 0
+
+    @property
+    def remaining_bytes(self) -> int | None:
+        if self.limit_bytes is None or self.limit_bytes <= 0:
+            return None
+        return max(0, self.limit_bytes - self.usage_bytes)
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    """Formats byte counts using base-1024 units matching Google Workspace quota limits (e.g. 15.00 GB)."""
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if val < 1024.0 or unit == "PB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _parse_int_opt(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def parse_drive_storage_quota(payload: dict[str, Any]) -> DriveStorageQuota | None:
+    """Parses Google Drive API v3 about.get storageQuota payload; returns None if absent."""
+    sq = payload.get("storageQuota")
+    if not isinstance(sq, dict) or not sq:
+        return None
+    limit_val = _parse_int_opt(sq.get("limit"))
+    if limit_val is not None and limit_val <= 0:
+        limit_val = None
+    usage_val = _parse_int_opt(sq.get("usage")) or 0
+    drive_val = _parse_int_opt(sq.get("usageInDrive")) or 0
+    trash_val = _parse_int_opt(sq.get("usageInDriveTrash")) or 0
+    return DriveStorageQuota(
+        limit_bytes=limit_val,
+        usage_bytes=usage_val,
+        usage_in_drive_bytes=drive_val,
+        usage_in_trash_bytes=trash_val,
+    )
+
+
+def evaluate_storage_quota(
+    target_user: str,
+    quota: DriveStorageQuota | None,
+    source_used_bytes: int | None = None,
+    *,
+    warn_ratio: float = STORAGE_QUOTA_WARN_RATIO,
+) -> list[Finding]:
+    """Compares source used bytes against target Google Drive storageQuota (My Drive targets)."""
+    if quota is None or quota.limit_bytes is None or quota.limit_bytes <= 0:
+        return []
+
+    limit = quota.limit_bytes
+    usage = quota.usage_bytes
+    remaining = max(0, limit - usage)
+    trash_note = (
+        f" (Note: {format_bytes_human(quota.usage_in_trash_bytes)} is currently in Drive Trash.)"
+        if quota.usage_in_trash_bytes >= _GIB
+        else ""
+    )
+
+    if usage >= limit:
+        return [
+            Finding(
+                code=IssueCode.TARGET_STORAGE_QUOTA_EXCEEDED,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="drive",
+                message=(
+                    f"Target Google user '{target_user}' has already reached or exceeded their "
+                    f"Drive storage quota ({format_bytes_human(usage)} used / "
+                    f"{format_bytes_human(limit)} limit).{trash_note}"
+                ),
+                remediation=(
+                    "Increase the user's Google Workspace storage limit (OU storage limit or "
+                    "license upgrade) or free up space before migrating."
+                ),
+            )
+        ]
+
+    if source_used_bytes is not None and source_used_bytes > remaining:
+        return [
+            Finding(
+                code=IssueCode.TARGET_STORAGE_QUOTA_EXCEEDED,
+                severity=Severity.ERROR,
+                side=Side.TARGET_GWS,
+                service="drive",
+                message=(
+                    f"Insufficient Google Drive storage for '{target_user}': source uses "
+                    f"{format_bytes_human(source_used_bytes)}, but only "
+                    f"{format_bytes_human(remaining)} remains ({format_bytes_human(usage)} used / "
+                    f"{format_bytes_human(limit)} limit).{trash_note}"
+                ),
+                remediation=(
+                    "Increase the user's Google Workspace storage limit (OU storage limit or "
+                    "license upgrade) or free up space before migrating."
+                ),
+            )
+        ]
+
+    projected = usage + (source_used_bytes or 0)
+    ratio = projected / limit
+    if ratio >= warn_ratio:
+        pct = round(ratio * 100)
+        if source_used_bytes is not None and source_used_bytes > 0:
+            msg = (
+                f"Google Drive storage for '{target_user}' will reach {pct}% of quota after "
+                f"migration (source {format_bytes_human(source_used_bytes)} + current "
+                f"{format_bytes_human(usage)} / {format_bytes_human(limit)} limit).{trash_note}"
+            )
+        else:
+            msg = (
+                f"Google Drive storage for '{target_user}' is already at {pct}% of quota "
+                f"({format_bytes_human(usage)} used / {format_bytes_human(limit)} limit).{trash_note}"
+            )
+        return [
+            Finding(
+                code=IssueCode.TARGET_STORAGE_QUOTA_LOW,
+                severity=Severity.WARNING,
+                side=Side.TARGET_GWS,
+                service="drive",
+                message=msg,
+                remediation=(
+                    "Consider increasing the user's Google Workspace storage limit before "
+                    "migration to leave headroom for metadata and file versions."
+                ),
+            )
+        ]
+    return []
 
 
 def _clone_findings(items: list[Finding]) -> list[Finding]:
@@ -93,8 +243,11 @@ class GoogleDriveValidator:
         self._sd_cache: dict[tuple[str, str], list[Finding]] = {}
         self._sd_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
-        self._folder_cache: dict[tuple[str, str, str], list[Finding]] = {}
+        self._folder_cache: dict[tuple[str, str, str], tuple[list[Finding], bool]] = {}
         self._folder_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+
+        self._quota_cache: dict[str, tuple[DriveStorageQuota | None, list[Finding]]] = {}
+        self._quota_locks: dict[str, asyncio.Lock] = {}
 
     async def _admin_headers(self) -> dict[str, str]:
         if self._get_admin_headers_cb is not None:
@@ -404,12 +557,15 @@ class GoogleDriveValidator:
         *,
         shared_drive_id: str = "",
         folder_id: str = "",
+        target_meta: dict[str, Any] | None = None,
     ) -> list[Finding]:
         findings, exists = await self._check_user_and_drive_ou(target_user)
         if not exists:
             return findings
 
-        needs_drive_token = bool(shared_drive_id or (folder_id and folder_id.lower() != "root"))
+        has_non_root_folder = bool(folder_id and folder_id.lower() != "root")
+        needs_quota = self._sp.check_target_storage_quota and not shared_drive_id
+        needs_drive_token = bool(shared_drive_id or has_non_root_folder or needs_quota)
         drive_token = ""
         if needs_drive_token:
             token_or_err = await self._mint_drive_token(target_user)
@@ -419,23 +575,103 @@ class GoogleDriveValidator:
             drive_token = token_or_err
 
         # Validate Shared Drive existence & Manager / Content Manager role (cached per user+drive).
+        is_shared_drive_target = bool(shared_drive_id)
         if shared_drive_id and drive_token:
             findings.extend(
                 await self._check_shared_drive_cached(target_user, shared_drive_id, drive_token)
             )
 
         # Validate target folder existence (and ownership when targeting My Drive, cached).
-        if folder_id and folder_id.lower() != "root" and drive_token:
-            findings.extend(
-                await self._check_target_folder_cached(
-                    target_user,
-                    folder_id,
-                    drive_token,
-                    in_shared_drive=bool(shared_drive_id),
-                )
+        if has_non_root_folder and drive_token:
+            folder_findings, folder_in_sd = await self._check_target_folder_cached(
+                target_user,
+                folder_id,
+                drive_token,
+                in_shared_drive=bool(shared_drive_id),
             )
+            findings.extend(folder_findings)
+            if folder_in_sd:
+                is_shared_drive_target = True
+
+        # Check My Drive storageQuota (skipped for Shared Drives, which use org pooled storage).
+        if self._sp.check_target_storage_quota and not is_shared_drive_target and drive_token:
+            quota, quota_findings = await self._get_storage_quota_cached(target_user, drive_token)
+            findings.extend(quota_findings)
+            if target_meta is not None:
+                target_meta["quota"] = quota
+            elif quota is not None:
+                findings.extend(evaluate_storage_quota(target_user, quota, None))
 
         return findings
+
+    async def _get_storage_quota_cached(
+        self, target_user: str, drive_token: str
+    ) -> tuple[DriveStorageQuota | None, list[Finding]]:
+        key = target_user.strip().lower()
+        if key not in self._quota_cache:
+            lock = self._quota_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._quota_locks[key] = lock
+            async with lock:
+                if key not in self._quota_cache:
+                    self._quota_cache[key] = await self._fetch_storage_quota(
+                        target_user, drive_token
+                    )
+        quota, cached_findings = self._quota_cache[key]
+        return quota, _clone_findings(cached_findings)
+
+    async def _fetch_storage_quota(
+        self, target_user: str, drive_token: str
+    ) -> tuple[DriveStorageQuota | None, list[Finding]]:
+        resp = await self._http.request(
+            "GET",
+            "https://www.googleapis.com/drive/v3/about",
+            headers={"Authorization": f"Bearer {drive_token}"},
+            params={"fields": "storageQuota"},
+        )
+        if resp.ok:
+            try:
+                payload = resp.json()
+            except ValueError:
+                return None, []
+            return parse_drive_storage_quota(payload), []
+
+        lower = resp.body.lower()
+        if any(
+            marker in lower
+            for marker in (
+                "service has been disabled",
+                "service disabled",
+                "drive service",
+                "not enabled for",
+            )
+        ):
+            return None, [
+                Finding(
+                    code=IssueCode.SERVICE_DISABLED_IN_OU,
+                    severity=Severity.ERROR,
+                    side=Side.TARGET_GWS,
+                    service="drive",
+                    message=f"Google Drive is disabled or unlicensed for '{target_user}'.",
+                    remediation="Enable Drive in the user's OU and assign a Drive-eligible license.",
+                )
+            ]
+        if is_google_quota_error(resp):
+            return None, [
+                Finding(
+                    code=IssueCode.TARGET_THROTTLED,
+                    severity=Severity.WARNING,
+                    side=Side.TARGET_GWS,
+                    service="drive",
+                    message=(
+                        f"Rate/quota limit checking Drive storage quota for '{target_user}' "
+                        f"(HTTP {resp.status}): {format_google_error(resp)}"
+                    ),
+                    remediation="Lower google.concurrency and retry.",
+                )
+            ]
+        return None, []
 
     async def _check_shared_drive_cached(
         self, target_user: str, shared_drive_id: str, drive_token: str
@@ -460,7 +696,7 @@ class GoogleDriveValidator:
         drive_token: str,
         *,
         in_shared_drive: bool = False,
-    ) -> list[Finding]:
+    ) -> tuple[list[Finding], bool]:
         key = (target_user.strip().lower(), "sd" if in_shared_drive else "md", folder_id.strip())
         if key not in self._folder_cache:
             lock = self._folder_locks.get(key)
@@ -472,7 +708,8 @@ class GoogleDriveValidator:
                     self._folder_cache[key] = await self._check_target_folder(
                         target_user, folder_id, drive_token, in_shared_drive=in_shared_drive
                     )
-        return _clone_findings(self._folder_cache[key])
+        cached_findings, folder_in_sd = self._folder_cache[key]
+        return _clone_findings(cached_findings), folder_in_sd
 
     async def _check_shared_drive(
         self, target_user: str, shared_drive_id: str, drive_token: str
@@ -608,7 +845,7 @@ class GoogleDriveValidator:
         drive_token: str,
         *,
         in_shared_drive: bool = False,
-    ) -> list[Finding]:
+    ) -> tuple[list[Finding], bool]:
         params = {
             "supportsAllDrives": "true",
             "fields": "id,name,mimeType,ownedByMe,trashed,driveId",
@@ -620,61 +857,76 @@ class GoogleDriveValidator:
             params=params,
         )
         if resp.status == 404:
-            return [
-                Finding(
-                    code=IssueCode.TARGET_FOLDER_NOT_FOUND,
-                    severity=Severity.ERROR,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=f"Target Drive folder '{folder_id}' not found for '{target_user}'.",
-                )
-            ]
+            return (
+                [
+                    Finding(
+                        code=IssueCode.TARGET_FOLDER_NOT_FOUND,
+                        severity=Severity.ERROR,
+                        side=Side.TARGET_GWS,
+                        service="drive",
+                        message=f"Target Drive folder '{folder_id}' not found for '{target_user}'.",
+                    )
+                ],
+                in_shared_drive,
+            )
         if not resp.ok:
-            return [
-                Finding(
-                    code=(
-                        IssueCode.TARGET_THROTTLED
-                        if is_google_quota_error(resp)
-                        else IssueCode.TARGET_API_ERROR
-                    ),
-                    severity=Severity.ERROR,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=(
-                        f"Target folder lookup failed (HTTP {resp.status}): "
-                        f"{format_google_error(resp)}"
-                    ),
-                )
-            ]
+            return (
+                [
+                    Finding(
+                        code=(
+                            IssueCode.TARGET_THROTTLED
+                            if is_google_quota_error(resp)
+                            else IssueCode.TARGET_API_ERROR
+                        ),
+                        severity=Severity.ERROR,
+                        side=Side.TARGET_GWS,
+                        service="drive",
+                        message=(
+                            f"Target folder lookup failed (HTTP {resp.status}): "
+                            f"{format_google_error(resp)}"
+                        ),
+                    )
+                ],
+                in_shared_drive,
+            )
         data = resp.json()
         if data.get("trashed") is True:
-            return [
-                Finding(
-                    code=IssueCode.TARGET_FOLDER_NOT_FOUND,
-                    severity=Severity.ERROR,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=f"Target Drive folder '{folder_id}' is in the Trash.",
-                    remediation="Restore the folder or choose a different destination folder ID.",
-                )
-            ]
+            return (
+                [
+                    Finding(
+                        code=IssueCode.TARGET_FOLDER_NOT_FOUND,
+                        severity=Severity.ERROR,
+                        side=Side.TARGET_GWS,
+                        service="drive",
+                        message=f"Target Drive folder '{folder_id}' is in the Trash.",
+                        remediation="Restore the folder or choose a different destination folder ID.",
+                    )
+                ],
+                in_shared_drive,
+            )
         parent_drive_id = str(data.get("driveId", "")).strip()
         if parent_drive_id and not in_shared_drive:
-            return await self._check_shared_drive_cached(target_user, parent_drive_id, drive_token)
+            sd_findings = await self._check_shared_drive_cached(
+                target_user, parent_drive_id, drive_token
+            )
+            return sd_findings, True
         if (
             not in_shared_drive
             and not parent_drive_id
             and self._sp.check_target_permissions
             and data.get("ownedByMe") is False
         ):
-            return [
-                Finding(
-                    code=IssueCode.TARGET_FOLDER_NOT_OWNED,
-                    severity=Severity.ERROR,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=f"Target user '{target_user}' is not the owner of folder '{folder_id}'.",
-                    remediation="Target user must own the destination My Drive folder.",
-                )
-            ]
-        return []
+            return (
+                [
+                    Finding(
+                        code=IssueCode.TARGET_FOLDER_NOT_OWNED,
+                        severity=Severity.ERROR,
+                        side=Side.TARGET_GWS,
+                        service="drive",
+                        message=f"Target user '{target_user}' is not the owner of folder '{folder_id}'.",
+                        remediation="Target user must own the destination My Drive folder.",
+                    )
+                ],
+                False,
+            )
+        return [], bool(in_shared_drive or parent_drive_id)

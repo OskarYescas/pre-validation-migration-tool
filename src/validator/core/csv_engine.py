@@ -23,6 +23,9 @@ EMAIL_RE = re.compile(
 
 # Google Shared Drive IDs commonly start with "0A" (base64url chars, typically 15-33 chars).
 SHARED_DRIVE_ID_RE = re.compile(r"^0A[A-Za-z0-9_-]{10,40}$")
+# General Google Drive folder/Shared Drive resource ID pattern.
+GOOGLE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+GOOGLE_DRIVE_HOSTS = frozenset({"drive.google.com"})
 
 # Recognized headers across GWM SmartMap and DIT Entity Scope CSVs.
 IDENTITY_HEADER_PAIRS = {
@@ -47,6 +50,8 @@ TARGET_FOLDER_HEADERS = {
     "Target Drive FolderID",
     "Target GDrive Folder ID",
     "Target GFolder",
+    "Target Drive URL",
+    "Target GDrive URL",
 }
 
 BINARY_MAGIC_PREFIXES = (
@@ -83,6 +88,130 @@ def is_valid_email(value: str) -> bool:
 
 def is_valid_shared_drive_id(value: str) -> bool:
     return bool(SHARED_DRIVE_ID_RE.match(value.strip()))
+
+
+def extract_google_drive_id(raw_value: str) -> tuple[str | None, str]:
+    """Extracts a Google Drive folder or Shared Drive ID from either a raw ID or Drive URL.
+
+    Supported URL forms:
+    - https://drive.google.com/drive/folders/<ID>
+    - https://drive.google.com/drive/u/0/folders/<ID>?usp=sharing
+    - https://drive.google.com/a/<domain>/drive/folders/<ID>
+    - https://drive.google.com/drive/mobile/folders/<ID>
+    - https://drive.google.com/open?id=<ID>
+    - https://drive.google.com/folderview?id=<ID>
+
+    Returns (extracted_id, error_reason). Raw IDs and 'root' pass through unchanged.
+    """
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return "", ""
+    if cleaned.lower() == "root":
+        return "root", ""
+
+    lower = cleaned.lower()
+    looks_like_url = "://" in cleaned or lower.startswith(("drive.google.com/", "www.drive.google.com/"))
+    if not looks_like_url:
+        return cleaned, ""
+
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    parsed = urlparse(candidate)
+    host = parsed.netloc.lower()
+    if host == "www.drive.google.com":
+        host = "drive.google.com"
+    if parsed.scheme.lower() not in {"http", "https"} or host not in GOOGLE_DRIVE_HOSTS:
+        return (
+            None,
+            (
+                f"Unsupported destination URL '{cleaned}'. Expected a Google Drive folder or Shared Drive URL "
+                "(https://drive.google.com/drive/folders/<ID>)."
+            ),
+        )
+
+    segs = [unquote(s).strip() for s in parsed.path.split("/") if s.strip()]
+    lower_segs = [s.lower() for s in segs]
+
+    if "file" in lower_segs and "d" in lower_segs:
+        return (
+            None,
+            f"Google Drive URL '{cleaned}' points to a file, not a folder or Shared Drive.",
+        )
+
+    # 1. .../folders/<ID> (covers /drive/folders/, /drive/u/N/folders/, /a/<domain>/drive/folders/, /mobile/folders/)
+    if "folders" in lower_segs:
+        idx = lower_segs.index("folders")
+        if idx + 1 < len(segs):
+            folder_id = segs[idx + 1]
+            if GOOGLE_DRIVE_ID_RE.match(folder_id):
+                return folder_id, ""
+        return (
+            None,
+            f"Google Drive URL '{cleaned}' is missing a valid folder or Shared Drive ID after '/folders/'.",
+        )
+
+    # 2. Legacy /open?id=<ID> or /folderview?id=<ID>
+    qs = parse_qs(parsed.query)
+    if qs.get("id"):
+        qid = unquote(qs["id"][0]).strip()
+        if GOOGLE_DRIVE_ID_RE.match(qid):
+            return qid, ""
+        return (
+            None,
+            f"Google Drive URL '{cleaned}' contains an invalid '?id=' value '{qid}'.",
+        )
+
+    return (
+        None,
+        (
+            f"Google Drive URL '{cleaned}' does not contain a folder or Shared Drive ID "
+            "(expected .../folders/<ID> or ?id=<ID>)."
+        ),
+    )
+
+
+_SP_LIBRARY_FIRST_SEGMENTS = frozenset(
+    {
+        "shared documents",
+        "documents",
+        "lists",
+        "siteassets",
+        "sitepages",
+        "style library",
+        "formservertemplates",
+    }
+)
+
+
+def detect_sp_library_or_view_url(info: NormalizedSpUrl) -> tuple[str, str] | None:
+    """Detects high-confidence SharePoint/OneDrive library, list, or .aspx view URLs.
+
+    Returns (suggested_site_url, detected_tail_path) when a URL clearly points into a
+    document library, list, or SharePoint Forms/AllItems.aspx view instead of the site root,
+    while leaving legitimate subsites (e.g. /sites/Eng/SubsiteA) untouched.
+    """
+    norm_path = info.path.rstrip("/") or "/"
+    norm_coll = info.collection_path.rstrip("/") or "/"
+    if norm_path == norm_coll:
+        return None
+
+    coll_segs = [s for s in norm_coll.split("/") if s]
+    path_segs = [s for s in norm_path.split("/") if s]
+    if len(path_segs) <= len(coll_segs):
+        return None
+
+    tail_segs = path_segs[len(coll_segs) :]
+    tail_lower = [s.lower() for s in tail_segs]
+
+    is_obvious_library_or_view = (
+        tail_lower[0] in _SP_LIBRARY_FIRST_SEGMENTS
+        or "forms" in tail_lower
+        or any(seg.endswith(".aspx") for seg in tail_lower)
+    )
+    if not is_obvious_library_or_view:
+        return None
+
+    suggested_site = f"https://{info.host}{'' if norm_coll == '/' else norm_coll}"
+    return suggested_site, "/".join(tail_segs)
 
 
 def normalize_sp_url(raw_url: str, *, folder_override: str = "") -> NormalizedSpUrl | None:

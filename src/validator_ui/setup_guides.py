@@ -285,8 +285,8 @@ CSV_TEMPLATES: dict[str, CsvTemplateSpec] = {
         ),
         description=(
             "Maps SharePoint site or OneDrive URLs to Target GUser. Optional columns: "
-            "Target Drive FolderID (My Drive folder ID or 0A... Shared Drive ID), "
-            "Source Folder Path, and Target Custom Folder Path."
+            "Target Drive FolderID (My Drive folder ID, 0A... Shared Drive ID, or drive.google.com folder URL), "
+            "Source Folder Path, Source SPLibrary, and Target Custom Folder Path."
         ),
     ),
 }

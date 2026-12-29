@@ -158,6 +158,7 @@ class TenantProfile:
             "sp_od": {
                 "check_target_permissions": self.sp_od.check_target_permissions,
                 "validate_onedrive_provisioning": self.sp_od.validate_onedrive_provisioning,
+                "check_target_storage_quota": self.sp_od.check_target_storage_quota,
             },
         }
 

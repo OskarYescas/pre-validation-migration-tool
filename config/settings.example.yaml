@@ -56,3 +56,5 @@ sp_od:
   check_target_permissions: true
   # Treat OneDrive URLs as personal sites under *-my.sharepoint.com/personal/...
   validate_onedrive_provisioning: true
+  # Compare source OneDrive/SharePoint used bytes against target Google My Drive storageQuota.
+  check_target_storage_quota: true

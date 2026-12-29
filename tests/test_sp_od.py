@@ -394,6 +394,235 @@ class SpOdValidatorTests(unittest.TestCase):
             # Row 4 (0A... Shared Drive ID placed directly in Target Drive FolderID): PASS
             self.assertEqual(report.rows[3].status, "PASS")
 
+    def test_live_sp_od_validates_google_drive_and_shared_drive_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sp_drive_urls_live.csv"
+            csv_path.write_text(
+                "Source SharePoint URL,Target GUser,Target Drive URL\n"
+                "https://example.sharepoint.com/sites/Eng,mig@contoso.com,https://drive.google.com/drive/u/0/folders/0ABcDeFgHiJkLmNoP?usp=sharing\n"
+                "https://example.sharepoint.com/sites/Ops,alice@contoso.com,https://drive.google.com/open?id=1MyFolderId123456\n",
+                encoding="utf-8",
+            )
+            seen_drive_urls: list[str] = []
+
+            def handler(method, url, headers, params):
+                if "/sites/example.sharepoint.com:/sites/" in url:
+                    return json_response(200, {"id": "site-ok"})
+                if "admin.googleapis.com" in url:
+                    return json_response(200, {"suspended": False, "archived": False})
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                if "drive/v3/" in url:
+                    seen_drive_urls.append(url)
+                if "drive/v3/drives/0ABcDeFgHiJkLmNoP" in url:
+                    return json_response(
+                        200,
+                        {"id": "0ABcDeFgHiJkLmNoP", "capabilities": {"canAddChildren": True}},
+                    )
+                if "drive/v3/files/0ABcDeFgHiJkLmNoP/permissions" in url:
+                    return json_response(
+                        200,
+                        {"permissions": [{"emailAddress": "mig@contoso.com", "role": "organizer"}]},
+                    )
+                if "drive/v3/files/1MyFolderId123456" in url:
+                    return json_response(
+                        200,
+                        {"id": "1MyFolderId123456", "ownedByMe": True, "trashed": False},
+                    )
+                return json_response(200, {"files": []})
+
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s"),
+                google=GoogleConfig(
+                    service_account_json="sa.json", super_admin_email="admin@contoso.com"
+                ),
+            )
+            report = asyncio.run(
+                run_sp_od_validation(
+                    csv_path, cfg, FakeHttpClient(handler), FakeMsftAuth(), FakeGoogleAuth()
+                )
+            )
+            self.assertEqual([r.status for r in report.rows], ["PASS", "PASS"])
+            self.assertTrue(any("drive/v3/drives/0ABcDeFgHiJkLmNoP" in u for u in seen_drive_urls))
+            self.assertTrue(any("drive/v3/files/1MyFolderId123456" in u for u in seen_drive_urls))
+
+    def test_storage_quota_exceeded_low_unlimited_and_shared_drive_skip(self) -> None:
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sp_quota.csv"
+            csv_path.write_text(
+                "Source SharePoint URL,Target GUser,Target Drive FolderID,Source Folder Path\n"
+                "https://contoso-my.sharepoint.com/personal/over_contoso_com,over@example.com,,\n"
+                "https://contoso-my.sharepoint.com/personal/full_contoso_com,full@example.com,,\n"
+                "https://contoso-my.sharepoint.com/personal/low_contoso_com,low@example.com,,\n"
+                "https://contoso-my.sharepoint.com/personal/unlim_contoso_com,unlim@example.com,,\n"
+                "https://contoso.sharepoint.com/sites/BigSite,admin@example.com,0ABcDeFgHiJkLmNoP,\n"
+                "https://contoso-my.sharepoint.com/personal/sub_contoso_com,sub@example.com,,SmallFolder\n",
+                encoding="utf-8",
+            )
+
+            source_used = {
+                "s-over": 20 * gib,   # 20 GB source > 13 GB free -> ERROR
+                "s-full": 1 * gib,    # target already 15/15 GB -> ERROR
+                "s-low": 10 * gib,    # 10 GB + 4 GB = 14/15 GB (93%) -> WARN
+                "s-unlim": 50 * gib,  # target unlimited -> PASS
+                "s-big": 500 * gib,   # Shared Drive target -> skip personal limit -> PASS
+                "s-sub": 50 * gib,    # Source Folder Path set -> don't compare full drive -> PASS
+            }
+            target_quotas = {
+                "over@example.com": {"limit": str(15 * gib), "usage": str(2 * gib), "usageInDriveTrash": str(2 * gib)},
+                "full@example.com": {"limit": str(15 * gib), "usage": str(15 * gib)},
+                "low@example.com": {"limit": str(15 * gib), "usage": str(4 * gib)},
+                "unlim@example.com": {"usage": str(10 * gib)},
+                "admin@example.com": {"limit": str(15 * gib), "usage": str(14 * gib)},
+                "sub@example.com": {"limit": str(15 * gib), "usage": str(2 * gib)},
+            }
+
+            def handler(method, url, headers, params):
+                if "/sites/contoso-my.sharepoint.com:/personal/over_contoso_com" in url:
+                    return json_response(200, {"id": "s-over"})
+                if "/sites/contoso-my.sharepoint.com:/personal/full_contoso_com" in url:
+                    return json_response(200, {"id": "s-full"})
+                if "/sites/contoso-my.sharepoint.com:/personal/low_contoso_com" in url:
+                    return json_response(200, {"id": "s-low"})
+                if "/sites/contoso-my.sharepoint.com:/personal/unlim_contoso_com" in url:
+                    return json_response(200, {"id": "s-unlim"})
+                if "/sites/contoso.sharepoint.com:/sites/BigSite" in url:
+                    return json_response(200, {"id": "s-big"})
+                if "/sites/contoso-my.sharepoint.com:/personal/sub_contoso_com" in url:
+                    return json_response(200, {"id": "s-sub"})
+                for sid, used in source_used.items():
+                    if f"/sites/{sid}/drive" in url:
+                        return json_response(
+                            200,
+                            {"id": f"d-{sid}", "name": "Documents", "quota": {"state": "normal", "used": used}},
+                        )
+                if "/drives/d-s-sub/root:/SmallFolder" in url:
+                    return json_response(200, {"id": "f-small", "name": "SmallFolder", "folder": {}})
+                if "admin.googleapis.com" in url:
+                    return json_response(200, {"suspended": False, "archived": False, "orgUnitPath": "/"})
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                if "drive/v3/about" in url:
+                    tok = (headers or {}).get("Authorization", "")
+                    user = tok.split("fake-google-token:")[-1]
+                    return json_response(200, {"storageQuota": target_quotas.get(user, {})})
+                if "drive/v3/drives/0ABcDeFgHiJkLmNoP" in url:
+                    return json_response(
+                        200, {"id": "0ABcDeFgHiJkLmNoP", "capabilities": {"canAddChildren": True}}
+                    )
+                if "drive/v3/files/0ABcDeFgHiJkLmNoP/permissions" in url:
+                    return json_response(
+                        200, {"permissions": [{"emailAddress": "admin@example.com", "role": "organizer"}]}
+                    )
+                return json_response(200, {"files": []})
+
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s", use_graph_batch=False),
+                google=GoogleConfig(
+                    service_account_json="sa.json", super_admin_email="admin@example.com"
+                ),
+            )
+            report = asyncio.run(
+                run_sp_od_validation(
+                    csv_path, cfg, FakeHttpClient(handler), FakeMsftAuth(), FakeGoogleAuth()
+                )
+            )
+            self.assertEqual(report.rows[0].status, "FAIL")
+            self.assertEqual(
+                [f.code for f in report.rows[0].findings], [IssueCode.TARGET_STORAGE_QUOTA_EXCEEDED]
+            )
+            self.assertIn("20.00 GB", report.rows[0].findings[0].message)
+            self.assertIn("Drive Trash", report.rows[0].findings[0].message)
+
+            self.assertEqual(report.rows[1].status, "FAIL")
+            self.assertEqual(
+                [f.code for f in report.rows[1].findings], [IssueCode.TARGET_STORAGE_QUOTA_EXCEEDED]
+            )
+
+            self.assertEqual(report.rows[2].status, "WARN")
+            self.assertEqual(
+                [f.code for f in report.rows[2].findings], [IssueCode.TARGET_STORAGE_QUOTA_LOW]
+            )
+            self.assertIn("93%", report.rows[2].findings[0].message)
+
+            self.assertEqual(report.rows[3].status, "PASS")
+            self.assertEqual(report.rows[4].status, "PASS")
+            self.assertEqual(report.rows[5].status, "PASS")
+
+    def test_live_library_url_in_site_column_warns_instead_of_site_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sp_lib_urls_live.csv"
+            csv_path.write_text(
+                "Source SharePoint URL,Target GUser\n"
+                "https://contoso.sharepoint.com/sites/Eng/FinanceDocs,alice@example.com\n"
+                "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents/Forms/AllItems.aspx,bob@example.com\n"
+                "https://contoso.sharepoint.com/sites/Eng/TotallyMissing,carol@example.com\n",
+                encoding="utf-8",
+            )
+
+            def handler(method, url, headers, params):
+                # Direct lookup of library/missing paths returns 404 from Graph /sites.
+                if "/sites/contoso.sharepoint.com:/sites/Eng/" in url:
+                    return json_response(404, {"error": {"code": "itemNotFound"}})
+                # Parent site /sites/Eng exists!
+                if url.endswith("/sites/contoso.sharepoint.com:/sites/Eng"):
+                    return json_response(200, {"id": "site-eng", "webUrl": "https://contoso.sharepoint.com/sites/Eng"})
+                if "/sites/site-eng/drives" in url:
+                    return json_response(
+                        200,
+                        {
+                            "value": [
+                                {
+                                    "id": "d-fin",
+                                    "name": "FinanceDocs",
+                                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/FinanceDocs",
+                                },
+                                {
+                                    "id": "d-docs",
+                                    "name": "Documents",
+                                    "webUrl": "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents",
+                                },
+                            ]
+                        },
+                    )
+                if "admin.googleapis.com" in url:
+                    return json_response(200, {"suspended": False, "archived": False, "orgUnitPath": "/"})
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                return json_response(200, {"files": []})
+
+            cfg = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s", use_graph_batch=False),
+                google=GoogleConfig(
+                    service_account_json="sa.json", super_admin_email="admin@example.com"
+                ),
+            )
+            report = asyncio.run(
+                run_sp_od_validation(
+                    csv_path, cfg, FakeHttpClient(handler), FakeMsftAuth(), FakeGoogleAuth()
+                )
+            )
+            # Row 1: custom library URL confirmed on parent site -> single WARN, not SITE_NOT_FOUND!
+            self.assertEqual(report.rows[0].status, "WARN")
+            self.assertEqual(
+                [f.code for f in report.rows[0].findings], [IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN]
+            )
+            self.assertIn("FinanceDocs", report.rows[0].findings[0].message)
+
+            # Row 2: Shared Documents view URL -> single deduplicated live-verified WARN!
+            self.assertEqual(report.rows[1].status, "WARN")
+            self.assertEqual(
+                [f.code for f in report.rows[1].findings], [IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN]
+            )
+            self.assertIn("Documents", report.rows[1].findings[0].message)
+
+            # Row 3: truly nonexistent child path -> normal SITE_NOT_FOUND ERROR!
+            self.assertEqual(report.rows[2].status, "FAIL")
+            self.assertEqual(
+                [f.code for f in report.rows[2].findings], [IssueCode.SITE_NOT_FOUND]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

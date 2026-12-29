@@ -40,7 +40,7 @@ class SpOdView(BaseWorkloadView):
             title="SharePoint & OneDrive Validation (Sites & Destinations)",
             subtitle=(
                 "Validate SharePoint sites/libraries/folders and OneDrive provisioning against "
-                "Google Shared Drives (0A...) and My Drive destinations."
+                "Google Shared Drives (0A...), My Drive folder IDs, or drive.google.com folder URLs."
             ),
             template_key="sp_od",
             get_active_profile=get_active_profile,
@@ -91,6 +91,19 @@ class SpOdView(BaseWorkloadView):
             row1,
             "ON: Verifies Manager/Content manager access on Shared Drives & ownership of My Drive folders (cached per target).\n"
             "OFF: Checks only that the target Shared Drive or folder exists.",
+        ).pack(side="left", padx=(0, 18))
+
+        self._storage_quota_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            row1,
+            text="Check Target Drive Storage Quota",
+            variable=self._storage_quota_var,
+            font=theme.font_small(),
+        ).pack(side="left", padx=(0, 4))
+        HelpBadge(
+            row1,
+            "ON: Compares source OneDrive/SharePoint used space against target Google My Drive storageQuota (flags exceeded or >=90% full; skipped for Shared Drives).\n"
+            "OFF: Skips per-user Google Drive storage quota checks.",
         ).pack(side="left")
 
         row2 = ctk.CTkFrame(parent, fg_color="transparent")
@@ -139,6 +152,7 @@ class SpOdView(BaseWorkloadView):
             sp_od=SpOdConfig(
                 check_target_permissions=bool(self._target_perms_var.get()),
                 validate_onedrive_provisioning=bool(self._od_prov_var.get()),
+                check_target_storage_quota=bool(self._storage_quota_var.get()),
             ),
         )
         msft_auth = EntraIdTokenProvider(cfg.msft)

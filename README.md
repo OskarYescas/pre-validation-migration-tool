@@ -64,6 +64,9 @@ Your saved tenant profiles (`config/profiles/`), logs, and reports stay untouche
 ## What's New
 
 ### Standardized Reporting, High-DPI UI & Documentation
+- **Google Drive Storage Quota Pre-Checks (My Drive):** Compares source OneDrive / SharePoint used space (`drive.quota.used`) against destination Google Drive `storageQuota` (`limit` vs. `usage` via `drive/v3/about?fields=storageQuota`, cached per user and skipped for Shared Drives), flagging users who are already full or lack enough remaining space (`TARGET_STORAGE_QUOTA_EXCEEDED`, `ERROR`) as well as accounts projected to reach >=90% capacity (`TARGET_STORAGE_QUOTA_LOW`, `WARNING`).
+- **SharePoint Document Library / View URL Warnings:** Detects SharePoint/OneDrive library, list, or `.aspx` view URLs pasted directly into `Source SharePoint URL` both offline and via live parent-site drive verification (`SP_LIBRARY_URL_IN_SITE_COLUMN`, `WARNING`), recommending the clean site root URL and `Source SPLibrary` value instead of failing with a generic `SITE_NOT_FOUND`.
+- **Google Drive & Shared Drive URL Support:** `Target Drive FolderID` (as well as `Target GSharedDrive` and `Target Drive URL`) now accepts full Google Drive URLs (`https://drive.google.com/drive/folders/<ID>`, `/drive/u/0/folders/<ID>`, `/a/<domain>/drive/folders/<ID>`, `/open?id=<ID>`, `/folderview?id=<ID>`) in addition to raw Drive/Shared Drive IDs, automatically extracting and routing `0A...` Shared Drives and rejecting non-folder/file URLs offline.
 - **Standardized Sorted 1-Row-Per-User CSV Exports:** Both **Export Full** CSV and **Export Failures CSV** now roll up all findings into one row per user/site, auto-sorted by `status` (`FAIL` → `WARN` → `SKIPPED` → `PASS`) → `owner` → `primary_issue` → `row_number`, with dedicated `msft_issues`, `gws_issues`, and `suggested_source` (Primary SMTP for alias replacements) columns. Companion `.json` exports preserve the full structured per-finding array.
 - **Complete Single-Line API Error Messages:** Parsed Google JSON error payloads cleanly into single-line summaries (up to 500 characters, zero embedded newlines) so full error details display cleanly in both the UI table and Windows Excel exports.
 - **High-DPI & Small-Screen Reports Table Fixes:** Treeview row height now scales dynamically from actual rendered DPI font metrics (preventing compressed rows on Windows 125%–200% scaling), data columns use non-crushing scrollable widths, initial window size fits within laptop monitor bounds, and the Reports view adds a **`▾ Hide Overview`** collapse toggle plus a draggable split divider above the remediation pane.
@@ -150,11 +153,12 @@ Matches Google Workspace's Data Import Tool 5-column layout:
 | :--- | :---: | :--- |
 | `Source SharePoint URL` | Yes | `https://contoso.sharepoint.com/sites/Engineering` or `https://contoso-my.sharepoint.com/personal/alice_contoso_com` |
 | `Target GUser` | Yes | `alice@example.com` (or migration admin email for Shared Drives) |
-| `Target Drive FolderID (Optional)` | No | Shared Drive ID (`0A...`) or existing Drive Folder ID (`AABc25...`) |
+| `Target Drive FolderID (Optional)` | No | Shared Drive ID (`0A...`), existing Drive Folder ID (`AABc25...`), or full Google Drive URL (`https://drive.google.com/drive/folders/<ID>`, `/drive/u/0/folders/<ID>`, `/open?id=<ID>`) |
 | `Source Folder Path (Optional)` | No | `Folder1/Subfolder` (relative to source library/OneDrive) |
 | `Target Custom Folder Path (Optional)` | No | `Projects/2026` |
 
-*(If `Target Drive FolderID` starts with `0A`, the validator automatically treats it as a **Google Shared Drive** and verifies the target user holds **Manager** (`organizer`) or **Content manager** (`fileOrganizer`) access.)*
+- **Google Drive URL & Shared Drive Auto-Detection:** `Target Drive FolderID` (and optional `Target Drive URL` / `Target GSharedDrive` columns) accepts either raw IDs or full `drive.google.com` folder/Shared Drive URLs. Whenever the extracted ID starts with `0A`, the validator automatically treats it as a **Google Shared Drive** and verifies the target user holds **Manager** (`organizer`) or **Content manager** (`fileOrganizer`) access.
+- **Document Library & List Validation:** Without extra columns, SharePoint/OneDrive validation checks the site/OneDrive root, default document library, and optional `Source Folder Path` (or `?RootFolder=` URL parameter). Adding optional `Source SPLibrary` or `Source SPList` columns validates named Document Libraries (and folders inside them) or SharePoint Lists as well.
 
 ---
 
@@ -329,7 +333,9 @@ Both **Export Full** CSV and **Export Failures CSV** emit a standardized **1-row
 | `SHARED_DRIVE_ACCESS_DENIED` | `ERROR` | `Target GUser` lacks write capability on the target Shared Drive. | Grant **Manager** (`organizer`) or **Content manager** (`fileOrganizer`) role on the Shared Drive. |
 | `TARGET_FOLDER_NOT_FOUND` | `ERROR` | Destination Drive folder ID does not exist, is inaccessible, or is in the Trash. | Restore the folder or provide a valid destination folder ID. |
 | `TARGET_FOLDER_NOT_OWNED` | `ERROR` | Destination My Drive folder is not owned by `Target GUser`. | Target a folder owned by `Target GUser`, map to a Shared Drive, or omit the folder ID to target root. |
-| `TARGET_THROTTLED` | `WARNING` *(probes/licensing)*<br>`ERROR` *(directory lookup)* | Google API rate limit (`HTTP 429`) persisted after automatic backoff. | Re-run affected rows via **Re-validate Failed/Warned** or lower `google.concurrency`. |
+| `TARGET_STORAGE_QUOTA_EXCEEDED` | `ERROR` | Destination Google My Drive user has already reached their storage cap, or source OneDrive/SharePoint used bytes exceed remaining available Google Drive quota. | Increase the user's Google Workspace storage limit (OU storage limit or license upgrade) or free up space before migrating. |
+| `TARGET_STORAGE_QUOTA_LOW` | `WARNING` | Destination Google My Drive user is already at, or projected to reach, >=90% of their storage limit after migration. | Consider increasing the user's Google Workspace storage limit before migration to leave headroom for metadata and versions. |
+| `TARGET_THROTTLED` | `WARNING` *(probes/licensing)*<br>`ERROR` *(directory lookup)* | Google API rate limit (`HTTP 429` or `HTTP 403` quota exceeded) persisted after automatic backoff. | Re-run affected rows via **Re-validate Failed/Warned** or lower `google.concurrency`. |
 | `TARGET_API_ERROR` | `WARNING` *(licensing)*<br>`ERROR` *(directory/Drive)* | Unexpected Google API error (for example, `licensing.googleapis.com` disabled in GCP or transient 5xx). | Review the response detail; verify required GCP APIs are enabled and re-validate. |
 
 ---
@@ -363,6 +369,7 @@ Both **Export Full** CSV and **Export Failures CSV** emit a standardized **1-row
 | `LIBRARY_OR_LIST_NOT_FOUND` | `ERROR` | Specified Document Library, default library, or SharePoint List does not exist on the site. | Confirm exact library/list name on the target site. |
 | `LIBRARY_TYPE_MISMATCH` | `ERROR` | A Document Library was mapped under `Source SPList`. | Move the mapping to the `Source SPLibrary` column. |
 | `SITE_ACCESS_DENIED` | `ERROR` | Microsoft Graph returned `HTTP 403` for the site, drive, library, or folder. | Confirm **Microsoft Graph** `Sites.Read.All` (with Admin Consent) is granted and verify site lock state. |
+| `SP_LIBRARY_URL_IN_SITE_COLUMN` | `WARNING` | A SharePoint/OneDrive Document Library, List, or `.aspx` view URL (e.g., `.../Shared Documents/Forms/AllItems.aspx` or `.../sites/Eng/FinanceDocs`) was placed directly in `Source SharePoint URL`. | Verify the URL; use the clean site root URL in `Source SharePoint URL` and place any specific library/list/folder in `Source SPLibrary`, `Source SPList`, or `Source Folder Path`. |
 
 *(Folder-level path misses under SharePoint/OneDrive emit `SOURCE_FOLDER_NOT_FOUND`, listed above.)*
 
@@ -389,7 +396,7 @@ Offline checks execute immediately upon selecting a CSV file, prior to any live 
 | `CSV_INVALID_EXTENSION`, `CSV_BINARY_OR_ENCODING`, `CSV_EMPTY`, `CSV_INVALID_SYNTAX` | `ERROR` | Input is not a valid UTF-8 plain-text `.csv` (e.g., binary `.xlsx` renamed to `.csv`, null bytes, empty file, or RFC-4180 quoting error). | Re-export from Excel or Sheets as plain-text UTF-8 CSV. |
 | `CSV_TRAILING_HEADER_COMMA`, `CSV_INVALID_HEADER`, `CSV_DUPLICATE_HEADER`, `CSV_WORKLOAD_MISMATCH` | `ERROR` | Header row contains blank/trailing columns, duplicate names, invalid prefixes, or columns for a different workload. | Generate a clean header via **Export CSV Template** for the selected workload. |
 | `CSV_COLUMN_COUNT_MISMATCH`, `CSV_EMPTY_REQUIRED_CELL` | `ERROR` | Row column count does not match the header row, or a required source/target cell is empty. | Correct malformed delimiters/quotes and populate all required cells. |
-| `INVALID_EMAIL_FORMAT`, `INVALID_URL_FORMAT`, `INVALID_DESTINATION_ID` | `ERROR` *(WARN when `http://` is normalized to `https://`)* | Invalid email syntax, malformed SharePoint/OneDrive URL or traversal segment (`..`), or invalid Shared Drive ID (must begin with `0A`). | Correct the address, URL, or `0A...` Shared Drive ID. |
+| `INVALID_EMAIL_FORMAT`, `INVALID_URL_FORMAT`, `INVALID_DESTINATION_ID` | `ERROR` *(WARN when `http://` is normalized to `https://`)* | Invalid email syntax, malformed SharePoint/OneDrive URL or traversal segment (`..`), invalid `0A...` Shared Drive ID, or non-folder/malformed Google Drive destination URL (e.g., `/file/d/...` or `/drive/my-drive`). | Correct the address, URL, or destination folder/Shared Drive ID (`https://drive.google.com/drive/folders/<ID>` or `0A...`). |
 | `DUPLICATE_SOURCE_KEY` | `ERROR` | Duplicate source user or identical SharePoint/OneDrive URL + folder path in the same CSV. | Deduplicate rows so each source entity appears once. |
 | `SP_SITE_SUBSITE_CONFLICT`, `SP_SITE_LIBRARY_CONFLICT`, `SP_NESTED_FOLDER_CONFLICT`, `SP_LIBRARY_REQUIRED_FOR_FOLDER` | `ERROR` | CSV maps both a parent site/folder and a nested subsite/library/subfolder concurrently, or specifies a folder without `Source SPLibrary`. | Remove overlapping parent/child mappings or supply `Source SPLibrary`. |
 | `SP_OVERLAPPING_URL_DUPLICATE` | `WARNING` | Overlapping OneDrive parent and child paths detected in the same CSV. | Review and remove redundant child paths to prevent duplicate data transfer. |

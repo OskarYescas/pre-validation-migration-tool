@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 from validator.auth.google_dwd import (
     ADMIN_SCOPES,
@@ -21,6 +22,8 @@ from validator.core.config import AppConfig
 from validator.core.csv_engine import (
     NormalizedSpUrl,
     check_sp_url_conflicts,
+    detect_sp_library_or_view_url,
+    extract_google_drive_id,
     is_valid_email,
     is_valid_shared_drive_id,
     normalize_sp_url,
@@ -45,7 +48,10 @@ from validator.workloads.prefetch import (
     prefetch_google_licenses,
     prefetch_msft_users,
 )
-from validator.workloads.sharepoint_onedrive.google_drive import GoogleDriveValidator
+from validator.workloads.sharepoint_onedrive.google_drive import (
+    GoogleDriveValidator,
+    evaluate_storage_quota,
+)
 from validator.workloads.sharepoint_onedrive.msft_sp_od import MsftSpOdValidator
 
 BATCH_WAVE_SIZE = 200
@@ -71,18 +77,38 @@ def _pick(row: dict[str, str], *keys: str) -> str:
     return ""
 
 
-def _resolve_drive_targets(row: dict[str, str]) -> tuple[str, str]:
-    """Resolves (shared_drive_id, folder_id), auto-detecting 0A... Shared Drive IDs in FolderID."""
-    shared_drive_id = _pick(row, "Target GSharedDrive")
-    folder_id = _pick(
+def _resolve_drive_targets(row: dict[str, str]) -> tuple[str, str, list[str]]:
+    """Resolves (shared_drive_id, folder_id, parse_errors), accepting raw IDs or Drive URLs."""
+    errors: list[str] = []
+    raw_sd = _pick(row, "Target GSharedDrive")
+    raw_folder = _pick(
         row,
         "Target Drive FolderID",
         "Target GDrive Folder ID",
         "Target GFolder",
+        "Target Drive URL",
+        "Target GDrive URL",
     )
+
+    shared_drive_id = ""
+    if raw_sd:
+        extracted_sd, err = extract_google_drive_id(raw_sd)
+        if extracted_sd is None:
+            errors.append(err)
+        else:
+            shared_drive_id = extracted_sd
+
+    folder_id = ""
+    if raw_folder:
+        extracted_folder, err = extract_google_drive_id(raw_folder)
+        if extracted_folder is None:
+            errors.append(err)
+        else:
+            folder_id = extracted_folder
+
     if not shared_drive_id and folder_id and is_valid_shared_drive_id(folder_id):
-        return folder_id, ""
-    return shared_drive_id, folder_id
+        return folder_id, "", errors
+    return shared_drive_id, folder_id, errors
 
 
 def _has_path_traversal(path_text: str) -> bool:
@@ -110,7 +136,7 @@ def validate_sp_od_csv_offline(
             "Source SPSubsite",
         )
         target_user = _pick(row, "Target GUser", "Destination Email", "Target Identity")
-        shared_drive_id, folder_id = _resolve_drive_targets(row)
+        shared_drive_id, folder_id, drive_parse_errors = _resolve_drive_targets(row)
         source_folder_path = _pick(row, "Source Folder Path")
         target_custom_path = _pick(row, "Target Custom Folder Path")
         target_summary = shared_drive_id or folder_id or target_user
@@ -135,6 +161,20 @@ def validate_sp_od_csv_offline(
                     severity=Severity.ERROR,
                     side=Side.CSV,
                     message=f"Invalid Target GUser email syntax: '{target_user}'.",
+                )
+            )
+
+        for err_msg in drive_parse_errors:
+            rr.add(
+                Finding(
+                    code=IssueCode.INVALID_DESTINATION_ID,
+                    severity=Severity.ERROR,
+                    side=Side.CSV,
+                    message=err_msg,
+                    remediation=(
+                        "Provide a valid Google Drive folder ID, 0A... Shared Drive ID, or "
+                        "folder URL (https://drive.google.com/drive/folders/<ID>)."
+                    ),
                 )
             )
 
@@ -189,6 +229,26 @@ def validate_sp_od_csv_offline(
                 )
             else:
                 normalized_by_row[row_num] = norm
+                lib_hint = detect_sp_library_or_view_url(norm)
+                if lib_hint is not None:
+                    suggested_site_url, detected_tail = lib_hint
+                    rr.add(
+                        Finding(
+                            code=IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN,
+                            severity=Severity.WARNING,
+                            side=Side.CSV,
+                            service="onedrive" if norm.is_onedrive else "sharepoint",
+                            message=(
+                                f"URL '{norm.normalized}' appears to include a SharePoint/OneDrive "
+                                f"library, list, or view path ('{detected_tail}') instead of the "
+                                f"site root ('{suggested_site_url}')."
+                            ),
+                            remediation=(
+                                f"Verify the URL: use '{suggested_site_url}' in Source SharePoint URL "
+                                "and place any specific library/folder in Source SPLibrary / Source Folder Path."
+                            ),
+                        )
+                    )
         elif is_valid_email(src):
             key = src.lower()
             if key in seen_onedrive_accounts:
@@ -520,6 +580,13 @@ async def run_sp_od_validation(
                 if cancel_event is not None and cancel_event.is_set():
                     return
 
+                src_meta: dict[str, int] = {}
+                dst_meta: dict[str, Any] = {}
+                target_user = _pick(
+                    rr.raw_row, "Target GUser", "Destination Email", "Target Identity"
+                )
+                shared_drive_id, folder_id, _ = _resolve_drive_targets(rr.raw_row)
+
                 async def _src_task() -> list[Finding]:
                     if rr.row_number in normalized_by_row:
                         norm = normalized_by_row[rr.row_number]
@@ -540,32 +607,65 @@ async def run_sp_od_validation(
                                 prefetched_drive = drive_resps.get(sid)
                             except ValueError:
                                 prefetched_drive = None
+                        src_folder = _pick(rr.raw_row, "Source Folder Path")
+                        want_drive_quota = bool(
+                            config.sp_od.check_target_storage_quota
+                            and not shared_drive_id
+                            and not src_folder
+                            and not norm.folder_path
+                        )
                         return await msft_validator.validate_site(
                             norm,
                             expect_root_collection=expect_root,
                             expected_library=_pick(rr.raw_row, "Source SPLibrary"),
                             expected_list=_pick(rr.raw_row, "Source SPList"),
-                            source_folder_path=_pick(rr.raw_row, "Source Folder Path"),
+                            source_folder_path=src_folder,
                             prefetched_site_resp=prefetched_site,
                             prefetched_drive_resp=prefetched_drive,
+                            check_default_drive_quota=want_drive_quota,
+                            metrics=src_meta,
                         )
-                    return await msft_validator.validate_onedrive_account(rr.source)
+                    return await msft_validator.validate_onedrive_account(
+                        rr.source, metrics=src_meta
+                    )
 
                 async def _dst_task() -> list[Finding]:
-                    target_user = _pick(
-                        rr.raw_row, "Target GUser", "Destination Email", "Target Identity"
-                    )
-                    shared_drive_id, folder_id = _resolve_drive_targets(rr.raw_row)
                     return await google_validator.validate_target(
-                        target_user, shared_drive_id=shared_drive_id, folder_id=folder_id
+                        target_user,
+                        shared_drive_id=shared_drive_id,
+                        folder_id=folder_id,
+                        target_meta=dst_meta,
                     )
 
                 try:
                     src_findings, dst_findings = await asyncio.gather(_src_task(), _dst_task())
+                    # If live M365 validation confirmed a library URL on the parent site, replace
+                    # the generic offline hint so the user gets one clear live-verified warning.
+                    if any(
+                        f.code == IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN for f in src_findings
+                    ):
+                        rr.findings = [
+                            f
+                            for f in rr.findings
+                            if not (
+                                f.code == IssueCode.SP_LIBRARY_URL_IN_SITE_COLUMN
+                                and f.side == Side.CSV
+                            )
+                        ]
                     for f in src_findings:
                         rr.add(f)
                     for f in dst_findings:
                         rr.add(f)
+                    if (
+                        config.sp_od.check_target_storage_quota
+                        and dst_meta.get("quota") is not None
+                    ):
+                        for f in evaluate_storage_quota(
+                            target_user,
+                            dst_meta["quota"],
+                            src_meta.get("source_used_bytes"),
+                        ):
+                            rr.add(f)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -664,10 +764,12 @@ async def run_sp_od_validation(
                     if _pick(rr.raw_row, "Source SPLibrary"):
                         continue
                     norm = normalized_by_row[rr.row_number]
+                    row_sd_id, _, _ = _resolve_drive_targets(rr.raw_row)
                     needs_default_drive = bool(
                         _pick(rr.raw_row, "Source Folder Path")
                         or norm.folder_path
                         or (norm.is_onedrive and config.sp_od.validate_onedrive_provisioning)
+                        or (config.sp_od.check_target_storage_quota and not row_sd_id)
                     )
                     if not needs_default_drive:
                         continue
