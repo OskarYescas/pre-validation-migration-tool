@@ -8,6 +8,8 @@ from tkinter import ttk
 
 import customtkinter as ctk
 
+from validator_ui.layout_metrics import compute_treeview_rowheight
+
 # Adaptive (light, dark) color pairs inspired by Google Workspace & Migration Planner.
 PRIMARY = ("#1A73E8", "#4DA3FF")
 PRIMARY_HOVER = ("#1557B0", "#2F86E6")
@@ -74,13 +76,6 @@ def resolved_color(pair: tuple[str, str]) -> str:
     """Resolves an adaptive (light, dark) color pair to the hex value for the active mode."""
     dark = ctk.get_appearance_mode().lower() == "dark"
     return pair[1] if dark else pair[0]
-
-
-def compute_treeview_rowheight(linespace: int, *, min_height: int = 30) -> int:
-    """Computes a comfortable Treeview row height from actual DPI-scaled font metrics."""
-    if linespace <= 0:
-        return min_height
-    return max(min_height, round(linespace * 1.65) + 6)
 
 
 def configure_treeview_style(style_name: str = "Validator.Treeview") -> None:

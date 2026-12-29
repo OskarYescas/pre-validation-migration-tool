@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import time
 import unittest
 
 from fakes import FakeHttpClient, json_response
+from validator.auth.msft_graph import decode_jwt_exp, make_cached_msft_headers_getter
 from validator.clients.http import HttpResponse, is_quota_exceeded_403
 from validator.core.config import GoogleConfig
 from validator.core.models import IssueCode, Severity
@@ -257,6 +261,108 @@ class SharedHelpersTests(unittest.TestCase):
         )
         self.assertEqual(skipped, [])
         self.assertEqual(len(client.calls), 0)
+
+    def test_check_google_user_licenses_multi_sku_or_semantics_and_distinct_product_and(
+        self,
+    ) -> None:
+        cfg = GoogleConfig(
+            service_account_json="sa.json",
+            super_admin_email="admin@example.com",
+            archived_user_sku_ids=(),
+            required_workspace_product_ids=(
+                "101002:1010020020",
+                "101002:1010020026",
+                "101031:1010310002",
+            ),
+        )
+
+        # User holds the 2nd SKU of 101002 (1010020026) + 1010310002 -> PASS (OR within 101002, AND across products).
+        def has_second_sku(method, url, headers, params):
+            if "/sku/1010020026/" in url or "/sku/1010310002/" in url:
+                return json_response(200, {"skuId": "ok"})
+            return json_response(404, {})
+
+        res_ok = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(has_second_sku),
+                cfg,
+                {"Authorization": "Bearer adm"},
+                "user@example.com",
+            )
+        )
+        self.assertEqual(res_ok, [])
+
+        # User lacks BOTH SKUs of 101002, holds 1010310002 -> 1 UNLICENSED_TARGET finding for 101002.
+        def missing_101002(method, url, headers, params):
+            if "/sku/1010310002/" in url:
+                return json_response(200, {"skuId": "1010310002"})
+            return json_response(404, {})
+
+        res_miss = asyncio.run(
+            check_google_user_licenses(
+                FakeHttpClient(missing_101002),
+                cfg,
+                {"Authorization": "Bearer adm"},
+                "user@example.com",
+            )
+        )
+        self.assertEqual(len(res_miss), 1)
+        self.assertEqual(res_miss[0].code, IssueCode.UNLICENSED_TARGET)
+        self.assertIn("101002", res_miss[0].message)
+        self.assertIn("1010020020", res_miss[0].message)
+        self.assertIn("1010020026", res_miss[0].message)
+
+    def test_msft_jwt_exp_caching_avoids_redundant_calls_and_refreshes_near_expiry(self) -> None:
+        def _make_jwt(exp: int) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode("ascii")
+            pay = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).rstrip(b"=").decode("ascii")
+            return f"{hdr}.{pay}.sig"
+
+        now = int(time.time())
+        long_jwt = _make_jwt(now + 3600)
+        expiring_jwt = _make_jwt(now + 30)  # Inside default 60s refresh buffer
+
+        self.assertEqual(decode_jwt_exp(long_jwt), float(now + 3600))
+        self.assertIsNone(decode_jwt_exp("non-jwt-token"))
+
+        class _CountingAuth:
+            def __init__(self, tokens: list[str]) -> None:
+                self._tokens = list(tokens)
+                self.calls = 0
+
+            def get_access_token(self) -> str:
+                self.calls += 1
+                idx = min(self.calls - 1, len(self._tokens) - 1)
+                return self._tokens[idx]
+
+        async def _run() -> None:
+            # 1) Long-lived JWT: concurrent + sequential calls invoke get_access_token only ONCE.
+            auth1 = _CountingAuth([long_jwt])
+            get_hdrs1 = make_cached_msft_headers_getter(auth1, refresh_buffer_s=60.0)
+            batch = await asyncio.gather(*[get_hdrs1() for _ in range(10)])
+            again = await get_hdrs1()
+            self.assertEqual(auth1.calls, 1)
+            self.assertTrue(all(h == {"Authorization": f"Bearer {long_jwt}"} for h in [*batch, again]))
+
+            # 2) Token expiring within 60s buffer triggers refresh on next call; new long token is cached.
+            auth2 = _CountingAuth([expiring_jwt, long_jwt])
+            get_hdrs2 = make_cached_msft_headers_getter(auth2, refresh_buffer_s=60.0)
+            h1 = await get_hdrs2()
+            h2 = await get_hdrs2()
+            h3 = await get_hdrs2()
+            self.assertEqual(h1["Authorization"], f"Bearer {expiring_jwt}")
+            self.assertEqual(h2["Authorization"], f"Bearer {long_jwt}")
+            self.assertEqual(h3["Authorization"], f"Bearer {long_jwt}")
+            self.assertEqual(auth2.calls, 2)
+
+            # 3) Non-JWT token falls back cleanly without breaking test fakes.
+            auth3 = _CountingAuth(["plain-tok"])
+            get_hdrs3 = make_cached_msft_headers_getter(auth3, refresh_buffer_s=60.0)
+            await get_hdrs3()
+            await get_hdrs3()
+            self.assertEqual(auth3.calls, 2)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

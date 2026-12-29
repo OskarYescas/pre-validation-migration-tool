@@ -18,6 +18,7 @@ from validator.core.config import GoogleConfig, SpOdConfig
 from validator.core.models import Finding, IssueCode, Severity, Side
 from validator.workloads.google_common import (
     check_google_user_licenses,
+    evaluate_prefetched_licenses,
     format_google_error,
     is_google_quota_error,
 )
@@ -233,7 +234,8 @@ class GoogleDriveValidator:
             self._deep_mode = "per_user" if deep_probe else "off"
 
         # In-run memoization caches + per-key asyncio locks (tokens stay in expiry-aware GoogleDwdTokenProvider)
-        self._user_cache: dict[str, tuple[list[Finding], bool]] = {}
+        # _user_cache maps email -> (findings, user_exists, user_active_for_drive_probe)
+        self._user_cache: dict[str, tuple[list[Finding], bool, bool]] = {}
         self._user_locks: dict[str, asyncio.Lock] = {}
 
         self._ou_drive_cache: dict[str, tuple[str, list[Finding]]] = {}
@@ -248,6 +250,9 @@ class GoogleDriveValidator:
 
         self._quota_cache: dict[str, tuple[DriveStorageQuota | None, list[Finding]]] = {}
         self._quota_locks: dict[str, asyncio.Lock] = {}
+
+        self._drive_probe_cache: dict[str, list[Finding]] = {}
+        self._drive_probe_locks: dict[str, asyncio.Lock] = {}
 
     async def _admin_headers(self) -> dict[str, str]:
         if self._get_admin_headers_cb is not None:
@@ -275,8 +280,8 @@ class GoogleDriveValidator:
 
     async def _check_user_and_drive_ou(
         self, target_user: str
-    ) -> tuple[list[Finding], bool]:
-        """Returns (findings, user_exists) cached per target_user."""
+    ) -> tuple[list[Finding], bool, bool]:
+        """Returns (findings, user_exists, user_active) cached per target_user."""
         key = target_user.strip().lower()
         if key not in self._user_cache:
             lock = self._user_locks.get(key)
@@ -286,12 +291,12 @@ class GoogleDriveValidator:
             async with lock:
                 if key not in self._user_cache:
                     self._user_cache[key] = await self._compute_user_and_drive_ou(target_user)
-        findings, exists = self._user_cache[key]
-        return _clone_findings(findings), exists
+        findings, exists, user_active = self._user_cache[key]
+        return _clone_findings(findings), exists, user_active
 
     async def _compute_user_and_drive_ou(
         self, target_user: str
-    ) -> tuple[list[Finding], bool]:
+    ) -> tuple[list[Finding], bool, bool]:
         findings: list[Finding] = []
         user, user_resp = await self._lookup_user(target_user)
         if user is None:
@@ -323,7 +328,7 @@ class GoogleDriveValidator:
                         ),
                     )
                 )
-            return findings, False
+            return findings, False, False
 
         is_suspended = user.get("suspended") is True
         is_archived = user.get("archived") is True
@@ -357,23 +362,13 @@ class GoogleDriveValidator:
             f.code in {IssueCode.TARGET_USER_ARCHIVED, IssueCode.UNLICENSED_TARGET}
             for f in license_findings
         )
+        user_active = not is_suspended and not is_archived and not has_license_issue
 
-        if self._deep_mode == "per_user":
-            token_or_err = await self._mint_drive_token(target_user)
-            if isinstance(token_or_err, Finding):
-                findings.append(token_or_err)
-                return findings, True
-            findings.extend(await self._probe_drive_service(target_user, token_or_err))
-        elif (
-            self._deep_mode == "per_ou"
-            and not is_suspended
-            and not is_archived
-            and not has_license_issue
-        ):
+        if self._deep_mode == "per_ou" and user_active:
             ou_path = str(user.get("orgUnitPath") or "/").strip() or "/"
             findings.extend(await self._probe_ou_drive_once(ou_path, target_user))
 
-        return findings, True
+        return findings, True, user_active
 
     async def _mint_drive_token(self, target_user: str) -> str | Finding:
         try:
@@ -449,15 +444,7 @@ class GoogleDriveValidator:
             for f in cached_findings
         ]
 
-    async def _probe_drive_service(self, target_user: str, drive_token: str) -> list[Finding]:
-        probe_resp = await self._http.request(
-            "GET",
-            "https://www.googleapis.com/drive/v3/files",
-            headers={"Authorization": f"Bearer {drive_token}"},
-            params={"pageSize": "1", "fields": "files(id)"},
-        )
-        if probe_resp.ok:
-            return []
+    def _classify_drive_probe_error(self, target_user: str, probe_resp: HttpResponse) -> list[Finding]:
         lower = probe_resp.body.lower()
         if any(
             marker in lower
@@ -476,6 +463,28 @@ class GoogleDriveValidator:
                     service="drive",
                     message=f"Google Drive is disabled or unlicensed for '{target_user}'.",
                     remediation="Enable Drive in the user's OU and assign a Drive-eligible license.",
+                )
+            ]
+        if "accessnotconfigured" in lower or "has not been used in project" in lower:
+            return [
+                Finding(
+                    code=IssueCode.API_NOT_ENABLED,
+                    severity=Severity.ERROR,
+                    side=Side.TARGET_GWS,
+                    service="drive",
+                    message="Google Drive API is not enabled in the GCP project.",
+                    remediation="Enable drive.googleapis.com in Google Cloud Console for the service account project.",
+                )
+            ]
+        if probe_resp.status == 401 or "unauthorized_client" in lower or "invalid_grant" in lower:
+            return [
+                Finding(
+                    code=IssueCode.DWD_NOT_PROPAGATED,
+                    severity=Severity.ERROR,
+                    side=Side.TARGET_GWS,
+                    service="drive",
+                    message=f"DWD authorization failed probing Drive for '{target_user}'.",
+                    remediation="Verify DWD client ID and drive.readonly scope in Admin Console (allow up to 24h).",
                 )
             ]
         if is_google_quota_error(probe_resp):
@@ -505,43 +514,43 @@ class GoogleDriveValidator:
             )
         ]
 
+    async def _probe_drive_service(self, target_user: str, drive_token: str) -> list[Finding]:
+        probe_resp = await self._http.request(
+            "GET",
+            "https://www.googleapis.com/drive/v3/files",
+            headers={"Authorization": f"Bearer {drive_token}"},
+            params={"pageSize": "1", "fields": "files(id)"},
+        )
+        if probe_resp.ok:
+            return []
+        return self._classify_drive_probe_error(target_user, probe_resp)
+
+    async def _probe_drive_service_cached(
+        self, target_user: str, drive_token: str
+    ) -> list[Finding]:
+        key = target_user.strip().lower()
+        if key not in self._drive_probe_cache:
+            lock = self._drive_probe_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._drive_probe_locks[key] = lock
+            async with lock:
+                if key not in self._drive_probe_cache:
+                    self._drive_probe_cache[key] = await self._probe_drive_service(
+                        target_user, drive_token
+                    )
+        return _clone_findings(self._drive_probe_cache[key])
+
     async def _check_licenses(
         self, target_user: str, *, skip_au_check: bool = False
     ) -> list[Finding]:
         if self._directory is not None and self._directory.au_prefetched:
-            findings: list[Finding] = []
-            if not skip_au_check:
-                au_sku = self._directory.lookup_au_sku(target_user)
-                if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
-                    findings.append(
-                        Finding(
-                            code=IssueCode.TARGET_USER_ARCHIVED,
-                            severity=Severity.ERROR,
-                            side=Side.TARGET_GWS,
-                            service="licensing",
-                            message=(
-                                f"Target user '{target_user}' holds Archived User SKU '{au_sku}'."
-                            ),
-                            remediation="Replace Archived User SKU with an active Workspace license.",
-                        )
-                    )
-            for pid in self._cfg.required_workspace_product_ids:
-                has_prod = self._directory.has_required_product(pid, target_user)
-                if has_prod is False:
-                    findings.append(
-                        Finding(
-                            code=IssueCode.UNLICENSED_TARGET,
-                            severity=Severity.ERROR,
-                            side=Side.TARGET_GWS,
-                            service="licensing",
-                            message=(
-                                f"Target user '{target_user}' is missing required Google license "
-                                f"for productId '{pid}'."
-                            ),
-                            remediation="Assign the required Workspace license before migration.",
-                        )
-                    )
-            return findings
+            return evaluate_prefetched_licenses(
+                self._directory,
+                self._cfg,
+                target_user,
+                skip_au_check=skip_au_check,
+            )
 
         return await check_google_user_licenses(
             self._http,
@@ -559,13 +568,17 @@ class GoogleDriveValidator:
         folder_id: str = "",
         target_meta: dict[str, Any] | None = None,
     ) -> list[Finding]:
-        findings, exists = await self._check_user_and_drive_ou(target_user)
+        findings, exists, user_active = await self._check_user_and_drive_ou(target_user)
         if not exists:
             return findings
 
         has_non_root_folder = bool(folder_id and folder_id.lower() != "root")
-        needs_quota = self._sp.check_target_storage_quota and not shared_drive_id
-        needs_drive_token = bool(shared_drive_id or has_non_root_folder or needs_quota)
+        quota_enabled = self._deep_mode == "per_user" and self._sp.check_target_storage_quota
+        needs_drive_token = bool(
+            shared_drive_id
+            or has_non_root_folder
+            or (self._deep_mode == "per_user" and user_active)
+        )
         drive_token = ""
         if needs_drive_token:
             token_or_err = await self._mint_drive_token(target_user)
@@ -593,14 +606,23 @@ class GoogleDriveValidator:
             if folder_in_sd:
                 is_shared_drive_target = True
 
-        # Check My Drive storageQuota (skipped for Shared Drives, which use org pooled storage).
-        if self._sp.check_target_storage_quota and not is_shared_drive_target and drive_token:
-            quota, quota_findings = await self._get_storage_quota_cached(target_user, drive_token)
-            findings.extend(quota_findings)
-            if target_meta is not None:
-                target_meta["quota"] = quota
-            elif quota is not None:
-                findings.extend(evaluate_storage_quota(target_user, quota, None))
+        # In Full Per-User mode (for active users):
+        # - For My Drive targets with storage quota enabled, drive/v3/about serves BOTH as the
+        #   Drive reachability/OU probe AND storage quota check (skipping redundant /files?pageSize=1).
+        # - Otherwise (Shared Drive targets or quota disabled), run the cached /files?pageSize=1 probe.
+        # In off / per_ou modes, per-user storage quota checks are skipped automatically.
+        if self._deep_mode == "per_user" and user_active and drive_token:
+            if quota_enabled and not is_shared_drive_target:
+                quota, quota_findings = await self._get_storage_quota_cached(
+                    target_user, drive_token
+                )
+                findings.extend(quota_findings)
+                if target_meta is not None:
+                    target_meta["quota"] = quota
+                elif quota is not None:
+                    findings.extend(evaluate_storage_quota(target_user, quota, None))
+            else:
+                findings.extend(await self._probe_drive_service_cached(target_user, drive_token))
 
         return findings
 
@@ -637,41 +659,7 @@ class GoogleDriveValidator:
                 return None, []
             return parse_drive_storage_quota(payload), []
 
-        lower = resp.body.lower()
-        if any(
-            marker in lower
-            for marker in (
-                "service has been disabled",
-                "service disabled",
-                "drive service",
-                "not enabled for",
-            )
-        ):
-            return None, [
-                Finding(
-                    code=IssueCode.SERVICE_DISABLED_IN_OU,
-                    severity=Severity.ERROR,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=f"Google Drive is disabled or unlicensed for '{target_user}'.",
-                    remediation="Enable Drive in the user's OU and assign a Drive-eligible license.",
-                )
-            ]
-        if is_google_quota_error(resp):
-            return None, [
-                Finding(
-                    code=IssueCode.TARGET_THROTTLED,
-                    severity=Severity.WARNING,
-                    side=Side.TARGET_GWS,
-                    service="drive",
-                    message=(
-                        f"Rate/quota limit checking Drive storage quota for '{target_user}' "
-                        f"(HTTP {resp.status}): {format_google_error(resp)}"
-                    ),
-                    remediation="Lower google.concurrency and retry.",
-                )
-            ]
-        return None, []
+        return None, self._classify_drive_probe_error(target_user, resp)
 
     async def _check_shared_drive_cached(
         self, target_user: str, shared_drive_id: str, drive_token: str

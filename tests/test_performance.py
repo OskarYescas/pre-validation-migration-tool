@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fakes import FakeGoogleAuth, FakeHttpClient, FakeMsftAuth, json_response
 from validator.auth.google_dwd import GoogleDwdTokenProvider
 from validator.clients.http import HttpResponse
-from validator.core.checkpoint import load_checkpoint
+from validator.core.checkpoint import CheckpointWriter, load_checkpoint
 from validator.core.config import AppConfig, GoogleConfig, McctConfig, MsftConfig, SpOdConfig
 from validator.core.models import IssueCode
 from validator.core.rate_limiter import (
@@ -1390,6 +1390,315 @@ class PerformanceTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(resp2.status, 403)
         self.assertEqual(attempts, 1)
+
+    async def test_checkpoint_writer_batches_flushes_every_50_rows_and_on_exit(self) -> None:
+        from validator.core.models import RowResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "batched.ckpt.jsonl"
+            flush_count = 0
+
+            with CheckpointWriter(
+                ckpt, workload="mcct", csv_path="test.csv", csv_sha256="abc123"
+            ) as writer:
+                # Header write already performed 1 initial flush. Wrap underlying file flush to count row flushes.
+                orig_fh = writer._fh
+                assert orig_fh is not None
+
+                class _CountingFile:
+                    def write(self, data: str) -> int:
+                        return orig_fh.write(data)
+
+                    def flush(self) -> None:
+                        nonlocal flush_count
+                        flush_count += 1
+                        orig_fh.flush()
+
+                    def close(self) -> None:
+                        orig_fh.close()
+
+                writer._fh = _CountingFile()  # type: ignore[assignment]
+                for i in range(1, 121):
+                    writer.record_row(
+                        RowResult(row_number=i + 1, source=f"u{i}@c.com", target=f"u{i}@g.com")
+                    )
+                # 120 rows with flush_every=50 -> flushes at row 50 and row 100 ONLY (2 flushes before exit).
+                self.assertEqual(flush_count, 2)
+
+            # __exit__ flushes the remaining 20 rows -> exactly 3 flushes total across 120 rows!
+            self.assertEqual(flush_count, 3)
+            reloaded = load_checkpoint(ckpt, expected_workload="mcct", expected_csv_sha256="abc123")
+            self.assertEqual(len(reloaded), 120)
+
+    async def test_prefetch_google_licenses_deduplicates_base_product_and_multi_sku_or_semantics(
+        self,
+    ) -> None:
+        from validator.workloads.google_common import evaluate_prefetched_licenses
+
+        product_calls: list[str] = []
+
+        def handler(method, url, headers, params):
+            if url == "https://admin.googleapis.com/admin/directory/v1/users":
+                return json_response(
+                    200,
+                    {
+                        "users": [
+                            {"primaryEmail": "a@g.com", "suspended": False, "archived": False},
+                            {"primaryEmail": "b@g.com", "suspended": False, "archived": False},
+                            {"primaryEmail": "c@g.com", "suspended": False, "archived": False},
+                            {"primaryEmail": "d@g.com", "suspended": False, "archived": False},
+                        ]
+                    },
+                )
+            if "/apps/licensing/v1/product/" in url and url.endswith("/users"):
+                pid = url.split("/product/")[1].split("/users")[0]
+                product_calls.append(pid)
+                if pid == "101034":
+                    return json_response(200, {"items": []})
+                if pid == "101002":
+                    return json_response(
+                        200,
+                        {
+                            "items": [
+                                {"userId": "a@g.com", "skuId": "1010020020"},
+                                {"userId": "b@g.com", "skuId": "1010020026"},
+                                {"userId": "d@g.com", "skuId": "1010020020"},
+                            ]
+                        },
+                    )
+                if pid == "101031":
+                    return json_response(
+                        200,
+                        {
+                            "items": [
+                                {"userId": "a@g.com", "skuId": "1010310002"},
+                                {"userId": "b@g.com", "skuId": "1010310002"},
+                                {"userId": "c@g.com", "skuId": "1010310002"},
+                            ]
+                        },
+                    )
+            return json_response(404, {})
+
+        async def _hdr() -> dict[str, str]:
+            return {"Authorization": "Bearer adm"}
+
+        g_cfg = GoogleConfig(
+            required_workspace_product_ids=(
+                "101002:1010020020",
+                "101002:1010020026",
+                "101031:1010310002",
+            )
+        )
+        g_dir = await prefetch_google_directory(FakeHttpClient(handler), g_cfg, _hdr)
+        assert g_dir is not None
+
+        # listForProduct for 101002 MUST be fetched only ONCE even though 2 SKUs share productId 101002!
+        self.assertEqual(product_calls.count("101002"), 1)
+        self.assertEqual(product_calls.count("101031"), 1)
+        self.assertEqual(product_calls.count("101034"), 1)
+
+        # a@g.com (SKU 20 + 101031) & b@g.com (SKU 26 + 101031) BOTH PASS (OR semantics within 101002).
+        self.assertEqual(evaluate_prefetched_licenses(g_dir, g_cfg, "a@g.com"), [])
+        self.assertEqual(evaluate_prefetched_licenses(g_dir, g_cfg, "b@g.com"), [])
+        # c@g.com lacks both SKUs of 101002 -> 1 UNLICENSED_TARGET finding.
+        f_c = evaluate_prefetched_licenses(g_dir, g_cfg, "c@g.com")
+        self.assertEqual([f.code for f in f_c], [IssueCode.UNLICENSED_TARGET])
+        self.assertIn("101002", f_c[0].message)
+        self.assertIn("1010020020", f_c[0].message)
+        self.assertIn("1010020026", f_c[0].message)
+        # d@g.com has 1010020020 but lacks 101031:1010310002 -> 1 UNLICENSED_TARGET finding (AND across products).
+        f_d = evaluate_prefetched_licenses(g_dir, g_cfg, "d@g.com")
+        self.assertEqual([f.code for f in f_d], [IssueCode.UNLICENSED_TARGET])
+        self.assertIn("101031", f_d[0].message)
+        self.assertIn("1010310002", f_d[0].message)
+
+    async def test_mcct_and_sp_od_pipeline_next_wave_batch_while_current_wave_runs(self) -> None:
+        # Prove wave 2's MSFT Graph $batch executes in the background BEFORE wave 1 finishes!
+        with tempfile.TemporaryDirectory() as tmp:
+            # --- 1) MCCT wave pipelining (10 rows, wave size = 5 -> 2 waves) ---
+            mcct_csv = Path(tmp) / "mcct10.csv"
+            mcct_csv.write_text(
+                "Source Exchange Email,Target GUser\n"
+                + "\n".join(f"u{i}@contoso.com,u{i}@g.com" for i in range(10))
+                + "\n",
+                encoding="utf-8",
+            )
+            mcct_wave2_batch_seen = asyncio.Event()
+            mcct_wave1_blocked = False
+            mcct_batches = 0
+
+            class _PipelinedMcctHttp(FakeHttpClient):
+                async def request(self, method, url, *, headers=None, params=None, json_body=None, data=None, max_retries=None):
+                    nonlocal mcct_batches, mcct_wave1_blocked
+                    if method == "POST" and url.endswith("/$batch"):
+                        mcct_batches += 1
+                        if mcct_batches == 2:
+                            mcct_wave2_batch_seen.set()
+                        reqs = (json_body or {}).get("requests") or []
+                        return json_response(
+                            200,
+                            {
+                                "responses": [
+                                    {"id": r["id"], "status": 200, "headers": {}, "body": {"value": []}}
+                                    for r in reqs
+                                ]
+                            },
+                        )
+                    if "/admin/directory/v1/users/u0%40g.com" in url:
+                        # Block row 0 of wave 1 until wave 2's $batch has already been sent!
+                        mcct_wave1_blocked = True
+                        await asyncio.wait_for(mcct_wave2_batch_seen.wait(), timeout=2.0)
+                    return await super().request(
+                        method,
+                        url,
+                        headers=headers,
+                        params=params,
+                        json_body=json_body,
+                        data=data,
+                        max_retries=max_retries,
+                    )
+
+            def mcct_handler(method, url, headers, params):
+                if url == "https://graph.microsoft.com/v1.0/users":
+                    return json_response(
+                        200,
+                        {
+                            "value": [
+                                {
+                                    "id": f"uid-{i}",
+                                    "userPrincipalName": f"u{i}@contoso.com",
+                                    "mail": f"u{i}@contoso.com",
+                                    "proxyAddresses": [f"SMTP:u{i}@contoso.com"],
+                                    "accountEnabled": True,
+                                    "assignedLicenses": [{"skuId": "e3"}],
+                                    "assignedPlans": [
+                                        {"service": "exchange", "capabilityStatus": "Enabled"}
+                                    ],
+                                }
+                                for i in range(10)
+                            ]
+                        },
+                    )
+                if "/admin/directory/v1/users/" in url:
+                    email = url.rsplit("/", 1)[-1].replace("%40", "@")
+                    return json_response(
+                        200,
+                        {"primaryEmail": email, "suspended": False, "archived": False, "orgUnitPath": "/"},
+                    )
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                return json_response(200, {"value": []})
+
+            cfg_mcct = AppConfig(
+                msft=MsftConfig(
+                    tenant_id="t",
+                    client_id="c",
+                    client_secret="s",
+                    use_graph_batch=True,
+                    graph_batch_threshold=5,
+                    bulk_prefetch_threshold=5,
+                ),
+                google=GoogleConfig(
+                    service_account_json="sa.json",
+                    super_admin_email="admin@g.com",
+                    bulk_prefetch_threshold=100,
+                ),
+                mcct=McctConfig(enabled_services=("mail",)),
+            )
+            with mock.patch("validator.workloads.mcct.runner.BATCH_WAVE_SIZE", 5):
+                rep_mcct = await run_mcct_validation(
+                    mcct_csv,
+                    cfg_mcct,
+                    _PipelinedMcctHttp(mcct_handler),
+                    FakeMsftAuth(),
+                    FakeGoogleAuth(),
+                    deep_probe_mode="off",
+                )
+            self.assertTrue(mcct_wave1_blocked)
+            self.assertTrue(mcct_wave2_batch_seen.is_set())
+            self.assertEqual(len(rep_mcct.rows), 10)
+            self.assertTrue(all(r.status == "PASS" for r in rep_mcct.rows))
+
+            # --- 2) SP/OD wave pipelining (10 rows, wave size = 5 -> 2 waves) ---
+            sp_csv = Path(tmp) / "sp10_pipe.csv"
+            sp_csv.write_text(
+                "Source SharePoint URL,Target GUser\n"
+                + "\n".join(f"https://contoso.sharepoint.com/sites/s{i},u{i}@g.com" for i in range(10))
+                + "\n",
+                encoding="utf-8",
+            )
+            sp_wave2_batch_seen = asyncio.Event()
+            sp_wave1_blocked = False
+            sp_batches = 0
+
+            class _PipelinedSpHttp(FakeHttpClient):
+                async def request(self, method, url, *, headers=None, params=None, json_body=None, data=None, max_retries=None):
+                    nonlocal sp_batches, sp_wave1_blocked
+                    if method == "POST" and url.endswith("/$batch"):
+                        sp_batches += 1
+                        if sp_batches == 2:
+                            sp_wave2_batch_seen.set()
+                        reqs = (json_body or {}).get("requests") or []
+                        return json_response(
+                            200,
+                            {
+                                "responses": [
+                                    {"id": r["id"], "status": 200, "headers": {}, "body": {"id": f"sid-{r['id']}"}}
+                                    for r in reqs
+                                ]
+                            },
+                        )
+                    if "/admin/directory/v1/users/u0%40g.com" in url:
+                        sp_wave1_blocked = True
+                        await asyncio.wait_for(sp_wave2_batch_seen.wait(), timeout=2.0)
+                    return await super().request(
+                        method,
+                        url,
+                        headers=headers,
+                        params=params,
+                        json_body=json_body,
+                        data=data,
+                        max_retries=max_retries,
+                    )
+
+            def sp_handler(method, url, headers, params):
+                if "/admin/directory/v1/users/" in url:
+                    email = url.rsplit("/", 1)[-1].replace("%40", "@")
+                    return json_response(
+                        200,
+                        {"primaryEmail": email, "suspended": False, "archived": False, "orgUnitPath": "/"},
+                    )
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                return json_response(200, {"files": []})
+
+            cfg_sp = AppConfig(
+                msft=MsftConfig(
+                    tenant_id="t",
+                    client_id="c",
+                    client_secret="s",
+                    use_graph_batch=True,
+                    graph_batch_threshold=5,
+                ),
+                google=GoogleConfig(
+                    service_account_json="sa.json",
+                    super_admin_email="admin@g.com",
+                    bulk_prefetch_threshold=100,
+                ),
+            )
+            with mock.patch("validator.workloads.sharepoint_onedrive.runner.BATCH_WAVE_SIZE", 5):
+                rep_sp = await run_sp_od_validation(
+                    sp_csv,
+                    cfg_sp,
+                    _PipelinedSpHttp(sp_handler),
+                    FakeMsftAuth(),
+                    FakeGoogleAuth(),
+                    deep_probe_mode="off",
+                )
+            self.assertTrue(sp_wave1_blocked)
+            self.assertTrue(sp_wave2_batch_seen.is_set())
+            self.assertEqual(len(rep_sp.rows), 10)
+            self.assertTrue(all(r.status == "PASS" for r in rep_sp.rows))
 
 
 if __name__ == "__main__":

@@ -93,16 +93,22 @@ class SpOdView(BaseWorkloadView):
             "OFF: Checks only that the target Shared Drive or folder exists.",
         ).pack(side="left", padx=(0, 18))
 
-        self._storage_quota_var = ctk.BooleanVar(value=True)
-        ctk.CTkSwitch(
+        self._preferred_storage_quota = True
+        self._storage_quota_var = ctk.BooleanVar(value=False)
+        self._storage_quota_switch = ctk.CTkSwitch(
             row1,
-            text="Check Target Drive Storage Quota",
+            text="Check Target Drive Storage Quota (Full Per-User only)",
             variable=self._storage_quota_var,
             font=theme.font_small(),
-        ).pack(side="left", padx=(0, 4))
+            state="disabled",
+            command=self._on_storage_quota_toggled,
+        )
+        self._storage_quota_switch.pack(side="left", padx=(0, 4))
         HelpBadge(
             row1,
-            "ON: Compares source OneDrive/SharePoint used space against target Google My Drive storageQuota (flags exceeded or >=90% full; skipped for Shared Drives).\n"
+            "Available only in Full Per-User mode (skipped automatically in Fast & Smart OU modes).\n"
+            "ON: Compares source OneDrive/SharePoint used space against target Google My Drive storageQuota\n"
+            "  via drive/v3/about (also serves as the Drive probe; skipped for Shared Drives).\n"
             "OFF: Skips per-user Google Drive storage quota checks.",
         ).pack(side="left")
 
@@ -120,6 +126,7 @@ class SpOdView(BaseWorkloadView):
             values=list(self._deep_mode_map.keys()),
             height=28,
             font=theme.font_small(),
+            command=self._on_deep_mode_changed,
         )
         self._deep_mode_seg.set("Smart OU")
         self._deep_mode_seg.pack(side="left", padx=(0, 4))
@@ -128,8 +135,25 @@ class SpOdView(BaseWorkloadView):
             "Fast (Admin): Directory + AU checks only (Shared Drive/folder checks still run via DWD cache).\n"
             "Smart OU (Recommended): Probes Drive per OU (2-user confirm on errors) — fast for 5K–50K+ sites,\n"
             "  but won't catch individual non-archived unlicensed users (e.g. Cloud Identity Free).\n"
-            "Full Per-User: Probes Drive for every unique target user individually.",
+            "Full Per-User: Probes Drive for every unique target user individually (enables My Drive storage quota checks).",
         ).pack(side="left")
+        self._sync_storage_quota_state()
+
+    def _on_storage_quota_toggled(self) -> None:
+        if self._deep_mode_map.get(self._deep_mode_seg.get(), "per_ou") == "per_user":
+            self._preferred_storage_quota = bool(self._storage_quota_var.get())
+
+    def _on_deep_mode_changed(self, _label: str) -> None:
+        self._sync_storage_quota_state()
+
+    def _sync_storage_quota_state(self) -> None:
+        is_per_user = self._deep_mode_map.get(self._deep_mode_seg.get(), "per_ou") == "per_user"
+        if is_per_user:
+            self._storage_quota_switch.configure(state="normal")
+            self._storage_quota_var.set(self._preferred_storage_quota)
+        else:
+            self._storage_quota_var.set(False)
+            self._storage_quota_switch.configure(state="disabled")
 
     def run_offline_check(self, csv_path: Path) -> ValidationReport:
         report, _ = validate_sp_od_csv_offline(csv_path)
@@ -145,6 +169,7 @@ class SpOdView(BaseWorkloadView):
         only_row_numbers: set[int] | None,
     ) -> ValidationReport:
         base_cfg = profile.to_app_config()
+        deep_mode = self._deep_mode_map.get(self._deep_mode_seg.get(), "per_ou")
         cfg = AppConfig(
             msft=base_cfg.msft,
             google=base_cfg.google,
@@ -152,12 +177,13 @@ class SpOdView(BaseWorkloadView):
             sp_od=SpOdConfig(
                 check_target_permissions=bool(self._target_perms_var.get()),
                 validate_onedrive_provisioning=bool(self._od_prov_var.get()),
-                check_target_storage_quota=bool(self._storage_quota_var.get()),
+                check_target_storage_quota=bool(
+                    deep_mode == "per_user" and self._storage_quota_var.get()
+                ),
             ),
         )
         msft_auth = EntraIdTokenProvider(cfg.msft)
         google_auth = GoogleDwdTokenProvider(cfg.google)
-        deep_mode = self._deep_mode_map.get(self._deep_mode_seg.get(), "per_ou")
         async with AiohttpClient(
             max_retries=max(cfg.msft.max_retries, cfg.google.max_retries)
         ) as http:

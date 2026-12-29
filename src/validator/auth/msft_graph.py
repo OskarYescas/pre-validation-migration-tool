@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import json
 import threading
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -29,20 +33,64 @@ class MsftTokenProvider(Protocol):
     def get_granted_roles(self) -> set[str]: ...
 
 
-def decode_jwt_roles(token: str) -> set[str]:
-    """Extracts the `roles` claim from a JWT access token without external JWT deps."""
-    import json
-
+def _decode_jwt_payload(token: str) -> dict[str, Any]:
     parts = token.split(".")
     if len(parts) != 3:
-        return set()
+        return {}
     payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
-        return set()
-    roles = payload.get("roles") or []
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def decode_jwt_roles(token: str) -> set[str]:
+    """Extracts the `roles` claim from a JWT access token without external JWT deps."""
+    roles = _decode_jwt_payload(token).get("roles") or []
     return {str(r) for r in roles}
+
+
+def decode_jwt_exp(token: str) -> float | None:
+    """Extracts the numeric `exp` Unix timestamp from a JWT access token, or None if unavailable."""
+    raw_exp = _decode_jwt_payload(token).get("exp")
+    if raw_exp is None or isinstance(raw_exp, bool):
+        return None
+    try:
+        return float(raw_exp)
+    except (TypeError, ValueError):
+        return None
+
+
+def make_cached_msft_headers_getter(
+    msft_auth: MsftTokenProvider,
+    *,
+    refresh_buffer_s: float = 60.0,
+) -> Callable[[], Awaitable[dict[str, str]]]:
+    """Returns an async header getter that caches the MSFT JWT in memory until `exp - refresh_buffer_s`.
+
+    Avoids hopping into `asyncio.to_thread(msft_auth.get_access_token)` on every Graph request
+    while automatically refreshing before expiry on multi-hour validation runs.
+    """
+    cached_token = ""
+    expires_at = 0.0
+    lock = asyncio.Lock()
+
+    async def _get_msft_headers() -> dict[str, str]:
+        nonlocal cached_token, expires_at
+        if cached_token and time.time() < (expires_at - refresh_buffer_s):
+            return {"Authorization": f"Bearer {cached_token}"}
+
+        async with lock:
+            if cached_token and time.time() < (expires_at - refresh_buffer_s):
+                return {"Authorization": f"Bearer {cached_token}"}
+            tok = await asyncio.to_thread(msft_auth.get_access_token)
+            exp = decode_jwt_exp(tok)
+            cached_token = tok
+            expires_at = exp if exp is not None else 0.0
+            return {"Authorization": f"Bearer {tok}"}
+
+    return _get_msft_headers
 
 
 def _load_certificate_credential(cfg: MsftConfig) -> dict[str, Any]:

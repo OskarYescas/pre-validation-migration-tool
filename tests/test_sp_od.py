@@ -478,6 +478,9 @@ class SpOdValidatorTests(unittest.TestCase):
                 "sub@example.com": {"limit": str(15 * gib), "usage": str(2 * gib)},
             }
 
+            about_calls: list[str] = []
+            files_probe_calls: list[str] = []
+
             def handler(method, url, headers, params):
                 if "/sites/contoso-my.sharepoint.com:/personal/over_contoso_com" in url:
                     return json_response(200, {"id": "s-over"})
@@ -506,7 +509,12 @@ class SpOdValidatorTests(unittest.TestCase):
                 if "drive/v3/about" in url:
                     tok = (headers or {}).get("Authorization", "")
                     user = tok.split("fake-google-token:")[-1]
+                    about_calls.append(user)
                     return json_response(200, {"storageQuota": target_quotas.get(user, {})})
+                if url == "https://www.googleapis.com/drive/v3/files":
+                    tok = (headers or {}).get("Authorization", "")
+                    files_probe_calls.append(tok.split("fake-google-token:")[-1])
+                    return json_response(200, {"files": []})
                 if "drive/v3/drives/0ABcDeFgHiJkLmNoP" in url:
                     return json_response(
                         200, {"id": "0ABcDeFgHiJkLmNoP", "capabilities": {"canAddChildren": True}}
@@ -525,7 +533,12 @@ class SpOdValidatorTests(unittest.TestCase):
             )
             report = asyncio.run(
                 run_sp_od_validation(
-                    csv_path, cfg, FakeHttpClient(handler), FakeMsftAuth(), FakeGoogleAuth()
+                    csv_path,
+                    cfg,
+                    FakeHttpClient(handler),
+                    FakeMsftAuth(),
+                    FakeGoogleAuth(),
+                    deep_probe_mode="per_user",
                 )
             )
             self.assertEqual(report.rows[0].status, "FAIL")
@@ -549,6 +562,154 @@ class SpOdValidatorTests(unittest.TestCase):
             self.assertEqual(report.rows[3].status, "PASS")
             self.assertEqual(report.rows[4].status, "PASS")
             self.assertEqual(report.rows[5].status, "PASS")
+
+            # My Drive rows use drive/v3/about as BOTH reachability probe & quota check (skipping /files).
+            self.assertEqual(
+                set(about_calls),
+                {
+                    "over@example.com",
+                    "full@example.com",
+                    "low@example.com",
+                    "unlim@example.com",
+                    "sub@example.com",
+                },
+            )
+            self.assertNotIn("admin@example.com", about_calls)
+            # Only the Shared Drive target (admin@example.com) uses /drive/v3/files?pageSize=1!
+            self.assertEqual(files_probe_calls, ["admin@example.com"])
+
+    def test_storage_quota_skipped_in_off_and_per_ou_modes_and_about_classifies_ou_disabled(
+        self,
+    ) -> None:
+        gib = 1024**3
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "sp_modes.csv"
+            csv_path.write_text(
+                "Source SharePoint URL,Target GUser\n"
+                "https://contoso-my.sharepoint.com/personal/u1_contoso_com,u1@example.com\n"
+                "https://contoso-my.sharepoint.com/personal/u2_contoso_com,u2@example.com\n"
+                "https://contoso.sharepoint.com/sites/Marketing,u3@example.com\n",
+                encoding="utf-8",
+            )
+
+            class _TrackingGoogleAuth(FakeGoogleAuth):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.minted: list[tuple[str, tuple[str, ...]]] = []
+
+                def get_access_token(self, subject_email: str, scopes: tuple[str, ...]) -> str:
+                    self.minted.append((subject_email, scopes))
+                    return super().get_access_token(subject_email, scopes)
+
+            def _make_mode_handler(
+                about_log: list[str], sp_drive_log: list[str]
+            ):
+                def _handler(method, url, headers, params):
+                    if "/sites/contoso-my.sharepoint.com:/personal/u1_contoso_com" in url:
+                        return json_response(200, {"id": "s-u1"})
+                    if "/sites/contoso-my.sharepoint.com:/personal/u2_contoso_com" in url:
+                        return json_response(200, {"id": "s-u2"})
+                    if "/sites/contoso.sharepoint.com:/sites/Marketing" in url:
+                        return json_response(200, {"id": "s-mkt"})
+                    if "/sites/s-mkt/drive" in url:
+                        sp_drive_log.append(url)
+                        return json_response(
+                            200, {"id": "d-mkt", "quota": {"state": "normal", "used": 100 * gib}}
+                        )
+                    if "/sites/s-u" in url and "/drive" in url:
+                        return json_response(
+                            200, {"id": "d-od", "quota": {"state": "normal", "used": 50 * gib}}
+                        )
+                    if "admin.googleapis.com" in url:
+                        return json_response(
+                            200, {"suspended": False, "archived": False, "orgUnitPath": "/Sales"}
+                        )
+                    if "licensing.googleapis.com" in url:
+                        return json_response(404, {})
+                    if "drive/v3/about" in url:
+                        about_log.append(url)
+                        return json_response(
+                            200, {"storageQuota": {"limit": str(15 * gib), "usage": str(15 * gib)}}
+                        )
+                    return json_response(200, {"files": []})
+
+                return _handler
+
+            for mode in ("off", "per_ou"):
+                about_calls: list[str] = []
+                sp_default_drive_calls: list[str] = []
+                handler = _make_mode_handler(about_calls, sp_default_drive_calls)
+
+                g_auth = _TrackingGoogleAuth()
+                cfg = AppConfig(
+                    msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s", use_graph_batch=False),
+                    google=GoogleConfig(
+                        service_account_json="sa.json",
+                        super_admin_email="admin@example.com",
+                        deep_probe_mode=mode,
+                    ),
+                )
+                report = asyncio.run(
+                    run_sp_od_validation(
+                        csv_path,
+                        cfg,
+                        FakeHttpClient(handler),
+                        FakeMsftAuth(),
+                        g_auth,
+                        deep_probe_mode=mode,
+                    )
+                )
+                # Storage quota is NEVER called in off or per_ou modes (even with check_target_storage_quota=True).
+                self.assertEqual(about_calls, [], f"about.get should not be called in mode={mode}")
+                self.assertEqual(sp_default_drive_calls, [], f"SP default drive not needed for quota in mode={mode}")
+                self.assertTrue(all(r.status == "PASS" for r in report.rows))
+                drive_tokens = [
+                    subj for subj, scopes in g_auth.minted if any("drive" in s for s in scopes)
+                ]
+                if mode == "off":
+                    self.assertEqual(drive_tokens, [])
+                else:
+                    # Smart OU probes only 1 representative user for /Sales, never all 3 users!
+                    self.assertEqual(len(drive_tokens), 1)
+
+            # In per_user mode, if drive/v3/about returns Drive service disabled, classify as SERVICE_DISABLED_IN_OU
+            # without falling back to /drive/v3/files.
+            files_calls_on_disabled: list[str] = []
+
+            def disabled_drive_handler(method, url, headers, params):
+                if "/sites/contoso" in url:
+                    return json_response(200, {"id": "s-ok"})
+                if "/sites/s-ok/drive" in url:
+                    return json_response(200, {"id": "d-ok", "quota": {"state": "normal", "used": 1 * gib}})
+                if "admin.googleapis.com" in url:
+                    return json_response(200, {"suspended": False, "archived": False, "orgUnitPath": "/NoDrive"})
+                if "licensing.googleapis.com" in url:
+                    return json_response(404, {})
+                if "drive/v3/about" in url:
+                    return json_response(
+                        403, {"error": {"message": "Google Drive service has been disabled for this user."}}
+                    )
+                if url == "https://www.googleapis.com/drive/v3/files":
+                    files_calls_on_disabled.append(url)
+                return json_response(200, {"files": []})
+
+            cfg_pu = AppConfig(
+                msft=MsftConfig(tenant_id="t", client_id="c", client_secret="s", use_graph_batch=False),
+                google=GoogleConfig(service_account_json="sa.json", super_admin_email="admin@example.com"),
+            )
+            rep_disabled = asyncio.run(
+                run_sp_od_validation(
+                    csv_path,
+                    cfg_pu,
+                    FakeHttpClient(disabled_drive_handler),
+                    FakeMsftAuth(),
+                    FakeGoogleAuth(),
+                    deep_probe_mode="per_user",
+                )
+            )
+            self.assertEqual(files_calls_on_disabled, [])
+            for rr in rep_disabled.rows:
+                self.assertEqual([f.code for f in rr.findings], [IssueCode.SERVICE_DISABLED_IN_OU])
 
     def test_live_library_url_in_site_column_warns_instead_of_site_not_found(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -10,7 +10,10 @@ from urllib.parse import quote
 
 from validator.clients.http import HttpClient
 from validator.core.config import GoogleConfig, MsftConfig
-from validator.workloads.google_common import ARCHIVED_USER_PRODUCT_ID
+from validator.workloads.google_common import (
+    ARCHIVED_USER_PRODUCT_ID,
+    group_required_license_entries,
+)
 from validator.workloads.msft_common import fetch_graph_pages
 
 BULK_USER_MAX_PAGES = 2000  # Up to ~2M users in Entra ID or ~1M users in Google Workspace.
@@ -278,57 +281,54 @@ async def _populate_google_licenses(
     cancel_event: asyncio.Event | None = None,
     max_pages: int = BULK_USER_MAX_PAGES,
 ) -> None:
-    """Populates Archived User (101034) and required product license maps via listForProduct."""
-    license_tasks: list[tuple[str, Awaitable[dict[str, str] | None]]] = []
-    if config.archived_user_sku_ids:
-        license_tasks.append(
-            (
-                ARCHIVED_USER_PRODUCT_ID,
-                _fetch_google_license_assignments(
-                    http,
-                    get_admin_headers,
-                    ARCHIVED_USER_PRODUCT_ID,
-                    customer,
-                    cancel_event=cancel_event,
-                    max_pages=max_pages,
-                ),
-            )
-        )
-    for entry in config.required_workspace_product_ids:
-        base_pid = entry.split(":", 1)[0].strip()
-        if not base_pid:
-            continue
-        license_tasks.append(
-            (
-                entry,
-                _fetch_google_license_assignments(
-                    http,
-                    get_admin_headers,
-                    base_pid,
-                    customer,
-                    cancel_event=cancel_event,
-                    max_pages=max_pages,
-                ),
-            )
-        )
+    """Populates Archived User (101034) and required product license maps via deduplicated listForProduct calls."""
+    grouped_required = group_required_license_entries(config.required_workspace_product_ids)
 
-    if not license_tasks:
+    # Deduplicate unique base productIds so multiple productId:skuId entries only call listForProduct once.
+    unique_pids: list[str] = []
+    if config.archived_user_sku_ids:
+        unique_pids.append(ARCHIVED_USER_PRODUCT_ID)
+    for base_pid, _ in grouped_required:
+        if base_pid not in unique_pids:
+            unique_pids.append(base_pid)
+
+    if not unique_pids:
         return
 
-    results = await asyncio.gather(*(task for _, task in license_tasks))
-    for (pid, _), mapping in zip(license_tasks, results, strict=True):
+    results = await asyncio.gather(
+        *(
+            _fetch_google_license_assignments(
+                http,
+                get_admin_headers,
+                pid,
+                customer,
+                cancel_event=cancel_event,
+                max_pages=max_pages,
+            )
+            for pid in unique_pids
+        )
+    )
+    mappings_by_pid: dict[str, dict[str, str]] = {
+        pid: mapping
+        for pid, mapping in zip(unique_pids, results, strict=True)
+        if mapping is not None
+    }
+
+    if config.archived_user_sku_ids and ARCHIVED_USER_PRODUCT_ID in mappings_by_pid:
+        directory.au_sku_by_email = mappings_by_pid[ARCHIVED_USER_PRODUCT_ID]
+        directory.au_prefetched = True
+
+    for base_pid, allowed_skus in grouped_required:
+        mapping = mappings_by_pid.get(base_pid)
         if mapping is None:
             continue
-        if pid == ARCHIVED_USER_PRODUCT_ID:
-            directory.au_sku_by_email = mapping
-            directory.au_prefetched = True
-        elif ":" in pid:
-            expected_sku = pid.split(":", 1)[1].strip()
-            directory.licensed_emails_by_product[pid] = {
-                uid for uid, sku in mapping.items() if sku == expected_sku
-            }
+        if not allowed_skus:
+            directory.licensed_emails_by_product[base_pid] = set(mapping.keys())
         else:
-            directory.licensed_emails_by_product[pid] = set(mapping.keys())
+            for sku in allowed_skus:
+                directory.licensed_emails_by_product[f"{base_pid}:{sku}"] = {
+                    uid for uid, assigned_sku in mapping.items() if assigned_sku == sku
+                }
 
 
 async def prefetch_google_licenses(

@@ -69,6 +69,122 @@ def is_google_quota_error(resp: HttpResponse) -> bool:
     return resp.status == 429 or is_quota_exceeded_403(resp.status, resp.body)
 
 
+def group_required_license_entries(
+    entries: tuple[str, ...] | list[str],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Groups `required_workspace_product_ids` by productId preserving order.
+
+    Multiple `productId:skuId` entries sharing the same `productId` use OR semantics
+    (a user satisfies that product requirement if they hold ANY listed SKU).
+    A bare `productId` entry (without `:skuId`) matches any SKU under that product.
+    Distinct `productId` groups remain ANDed together.
+    """
+    order: list[str] = []
+    skus_by_pid: dict[str, list[str] | None] = {}
+    for raw in entries:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if ":" in cleaned:
+            pid, _, sku = cleaned.partition(":")
+            pid = pid.strip()
+            sku = sku.strip()
+            if not pid:
+                continue
+            if pid not in skus_by_pid:
+                order.append(pid)
+                skus_by_pid[pid] = []
+            bucket = skus_by_pid[pid]
+            if bucket is not None and sku and sku not in bucket:
+                bucket.append(sku)
+        else:
+            pid = cleaned
+            if pid not in skus_by_pid:
+                order.append(pid)
+            skus_by_pid[pid] = None
+    return [
+        (pid, () if skus_by_pid[pid] is None else tuple(skus_by_pid[pid] or ()))
+        for pid in order
+    ]
+
+
+def evaluate_prefetched_licenses(
+    directory: object,
+    config: GoogleConfig,
+    target_email: str,
+    *,
+    skip_au_check: bool = False,
+) -> list[Finding]:
+    """Evaluates Archived User and required Workspace licenses against a prefetched GoogleUserDirectory.
+
+    Applies OR semantics across multiple `productId:skuId` entries sharing the same `productId`,
+    and AND semantics across distinct `productId` groups.
+    """
+    findings: list[Finding] = []
+    if not skip_au_check:
+        au_sku = directory.lookup_au_sku(target_email)  # type: ignore[attr-defined]
+        if au_sku and au_sku in set(config.archived_user_sku_ids):
+            findings.append(
+                Finding(
+                    code=IssueCode.TARGET_USER_ARCHIVED,
+                    severity=Severity.ERROR,
+                    side=Side.TARGET_GWS,
+                    service="licensing",
+                    message=f"Target user '{target_email}' holds Archived User SKU '{au_sku}'.",
+                    remediation="Replace Archived User SKU with an active Workspace license.",
+                )
+            )
+
+    for base_pid, allowed_skus in group_required_license_entries(
+        config.required_workspace_product_ids
+    ):
+        if not allowed_skus:
+            has_prod = directory.has_required_product(base_pid, target_email)  # type: ignore[attr-defined]
+            if has_prod is False:
+                findings.append(
+                    Finding(
+                        code=IssueCode.UNLICENSED_TARGET,
+                        severity=Severity.ERROR,
+                        side=Side.TARGET_GWS,
+                        service="licensing",
+                        message=(
+                            f"Target user '{target_email}' is missing required Google license "
+                            f"for productId '{base_pid}'."
+                        ),
+                        remediation="Assign the required Workspace license before migration.",
+                    )
+                )
+            continue
+
+        # Multi-SKU OR semantics within the same productId: user passes if they hold ANY listed SKU.
+        sku_results = [
+            directory.has_required_product(f"{base_pid}:{sku}", target_email)  # type: ignore[attr-defined]
+            for sku in allowed_skus
+        ]
+        if any(r is True for r in sku_results):
+            continue
+        if any(r is False for r in sku_results):
+            sku_label = (
+                f"{base_pid}:{allowed_skus[0]}"
+                if len(allowed_skus) == 1
+                else f"{base_pid} (accepted SKUs: {', '.join(allowed_skus)})"
+            )
+            findings.append(
+                Finding(
+                    code=IssueCode.UNLICENSED_TARGET,
+                    severity=Severity.ERROR,
+                    side=Side.TARGET_GWS,
+                    service="licensing",
+                    message=(
+                        f"Target user '{target_email}' is missing required Google license "
+                        f"for '{sku_label}'."
+                    ),
+                    remediation="Assign the required Workspace license before migration.",
+                )
+            )
+    return findings
+
+
 async def _get_license_assignment(
     http: HttpClient,
     admin_headers: dict[str, str],
@@ -182,11 +298,10 @@ async def check_google_user_licenses(
                 )
             )
 
-    for entry in config.required_workspace_product_ids:
-        raw_entry = entry.strip()
-        if not raw_entry:
-            continue
-        if ":" not in raw_entry:
+    for base_pid, allowed_skus in group_required_license_entries(
+        config.required_workspace_product_ids
+    ):
+        if not allowed_skus:
             findings.append(
                 Finding(
                     code=IssueCode.TARGET_API_ERROR,
@@ -194,7 +309,7 @@ async def check_google_user_licenses(
                     side=Side.TARGET_GWS,
                     service="licensing",
                     message=(
-                        f"Skipped per-user license check for bare productId '{raw_entry}': "
+                        f"Skipped per-user license check for bare productId '{base_pid}': "
                         "Google's licenseAssignments.get API requires 'productId:skuId' "
                         "(e.g. '101002:1010020020') when bulk prefetch is not active."
                     ),
@@ -206,11 +321,59 @@ async def check_google_user_licenses(
             )
             continue
 
-        product_id, _, sku_id = raw_entry.partition(":")
-        resp = await _get_license_assignment(
-            http, admin_headers, product_id.strip(), sku_id.strip(), encoded
+        # Multi-SKU OR semantics within the same productId: user passes if ANY listed SKU returns 200.
+        responses = await asyncio.gather(
+            *(
+                _get_license_assignment(http, admin_headers, base_pid, sku, encoded)
+                for sku in allowed_skus
+            )
         )
-        if resp.status == 404:
+        if any(resp.ok for resp in responses):
+            continue
+
+        sku_label = (
+            f"{base_pid}:{allowed_skus[0]}"
+            if len(allowed_skus) == 1
+            else f"{base_pid} (accepted SKUs: {', '.join(allowed_skus)})"
+        )
+        throttled_resp = next((r for r in responses if is_google_quota_error(r)), None)
+        api_error_resp = next(
+            (r for r in responses if r.status != 404 and not is_google_quota_error(r)),
+            None,
+        )
+        if throttled_resp is not None:
+            detail = format_google_error(throttled_resp)
+            findings.append(
+                Finding(
+                    code=IssueCode.TARGET_THROTTLED,
+                    severity=Severity.WARNING,
+                    side=Side.TARGET_GWS,
+                    service="licensing",
+                    message=(
+                        f"Rate/quota limit checking license '{sku_label}' for "
+                        f"'{target_email}' (HTTP {throttled_resp.status}): {detail}"
+                    ),
+                    remediation=(
+                        "Re-validate affected rows, lower google.concurrency, or request a "
+                        "higher Queries per minute quota for licensing.googleapis.com in GCP."
+                    ),
+                )
+            )
+        elif api_error_resp is not None:
+            detail = format_google_error(api_error_resp)
+            findings.append(
+                Finding(
+                    code=IssueCode.TARGET_API_ERROR,
+                    severity=Severity.WARNING,
+                    side=Side.TARGET_GWS,
+                    service="licensing",
+                    message=(
+                        f"Licensing API check for '{sku_label}' returned HTTP "
+                        f"{api_error_resp.status}: {detail}"
+                    ),
+                )
+            )
+        else:
             findings.append(
                 Finding(
                     code=IssueCode.UNLICENSED_TARGET,
@@ -219,41 +382,9 @@ async def check_google_user_licenses(
                     service="licensing",
                     message=(
                         f"Target user '{target_email}' is missing required Google license "
-                        f"'{raw_entry}'."
+                        f"'{sku_label}'."
                     ),
                     remediation="Assign the required Workspace license before migration.",
-                )
-            )
-        elif is_google_quota_error(resp):
-            detail = format_google_error(resp)
-            findings.append(
-                Finding(
-                    code=IssueCode.TARGET_THROTTLED,
-                    severity=Severity.WARNING,
-                    side=Side.TARGET_GWS,
-                    service="licensing",
-                    message=(
-                        f"Rate/quota limit checking license '{raw_entry}' for "
-                        f"'{target_email}' (HTTP {resp.status}): {detail}"
-                    ),
-                    remediation=(
-                        "Re-validate affected rows, lower google.concurrency, or request a "
-                        "higher Queries per minute quota for licensing.googleapis.com in GCP."
-                    ),
-                )
-            )
-        elif not resp.ok:
-            detail = format_google_error(resp)
-            findings.append(
-                Finding(
-                    code=IssueCode.TARGET_API_ERROR,
-                    severity=Severity.WARNING,
-                    side=Side.TARGET_GWS,
-                    service="licensing",
-                    message=(
-                        f"Licensing API check for '{raw_entry}' returned HTTP "
-                        f"{resp.status}: {detail}"
-                    ),
                 )
             )
     return findings

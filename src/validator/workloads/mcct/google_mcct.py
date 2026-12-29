@@ -13,6 +13,7 @@ from validator.core.config import GoogleConfig, McctConfig
 from validator.core.models import Finding, IssueCode, Severity, Side
 from validator.workloads.google_common import (
     check_google_user_licenses,
+    evaluate_prefetched_licenses,
     extract_google_error_detail,
     format_google_error,
     is_google_quota_error,
@@ -381,39 +382,12 @@ class GoogleMcctValidator:
         self, target_email: str, *, skip_au_check: bool = False
     ) -> list[Finding]:
         if self._directory is not None and self._directory.au_prefetched:
-            findings: list[Finding] = []
-            if not skip_au_check:
-                au_sku = self._directory.lookup_au_sku(target_email)
-                if au_sku and au_sku in set(self._cfg.archived_user_sku_ids):
-                    findings.append(
-                        Finding(
-                            code=IssueCode.TARGET_USER_ARCHIVED,
-                            severity=Severity.ERROR,
-                            side=Side.TARGET_GWS,
-                            service="licensing",
-                            message=(
-                                f"Target user '{target_email}' holds Archived User SKU '{au_sku}'."
-                            ),
-                            remediation="Replace Archived User SKU with an active Workspace license.",
-                        )
-                    )
-            for pid in self._cfg.required_workspace_product_ids:
-                has_prod = self._directory.has_required_product(pid, target_email)
-                if has_prod is False:
-                    findings.append(
-                        Finding(
-                            code=IssueCode.UNLICENSED_TARGET,
-                            severity=Severity.ERROR,
-                            side=Side.TARGET_GWS,
-                            service="licensing",
-                            message=(
-                                f"Target user '{target_email}' is missing required Google license "
-                                f"for productId '{pid}'."
-                            ),
-                            remediation="Assign the required Workspace license before migration.",
-                        )
-                    )
-            return findings
+            return evaluate_prefetched_licenses(
+                self._directory,
+                self._cfg,
+                target_email,
+                skip_au_check=skip_au_check,
+            )
 
         return await check_google_user_licenses(
             self._http,

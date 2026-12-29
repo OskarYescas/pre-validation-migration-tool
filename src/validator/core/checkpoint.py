@@ -103,22 +103,34 @@ def load_checkpoint(
     return completed
 
 
+CHECKPOINT_FLUSH_INTERVAL = 50
+
+
 class CheckpointWriter:
-    """Append-only JSONL checkpoint writer flushed after each completed row."""
+    """Append-only JSONL checkpoint writer flushed every 50 rows and on exit."""
 
     def __init__(
-        self, path: str | Path, *, workload: str, csv_path: str, csv_sha256: str = ""
+        self,
+        path: str | Path,
+        *,
+        workload: str,
+        csv_path: str,
+        csv_sha256: str = "",
+        flush_every: int = CHECKPOINT_FLUSH_INTERVAL,
     ) -> None:
         self._path = Path(path)
         self._workload = workload
         self._csv_path = csv_path
         self._csv_sha256 = csv_sha256
+        self._flush_every = max(1, int(flush_every))
+        self._unflushed = 0
         self._fh: IO[str] | None = None
 
     def __enter__(self) -> CheckpointWriter:  # noqa: PYI034
         self._path.parent.mkdir(parents=True, exist_ok=True)
         is_new = not self._path.exists() or self._path.stat().st_size == 0
         self._fh = self._path.open("a", encoding="utf-8")
+        self._unflushed = 0
         if os.name == "posix":
             with suppress(OSError):
                 os.chmod(self._path, 0o600)
@@ -145,9 +157,15 @@ class CheckpointWriter:
             "findings": [f.to_dict() for f in rr.findings],
         }
         self._fh.write(json.dumps(record, separators=(",", ":")) + "\n")
-        self._fh.flush()
+        self._unflushed += 1
+        if self._unflushed >= self._flush_every:
+            self._fh.flush()
+            self._unflushed = 0
 
     def __exit__(self, *_: object) -> None:
         if self._fh is not None:
+            if self._unflushed > 0:
+                self._fh.flush()
+                self._unflushed = 0
             self._fh.close()
             self._fh = None

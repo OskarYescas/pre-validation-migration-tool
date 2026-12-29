@@ -622,7 +622,15 @@ class ReportExportAndGuidesTests(unittest.TestCase):
             self.assertEqual(row2["details"], "All checks passed")
 
     def test_treeview_rowheight_scales_with_high_dpi_font_metrics(self) -> None:
-        from validator_ui.theme import compute_treeview_rowheight
+        import importlib
+        import sys
+        from unittest import mock
+
+        # Prove layout_metrics imports cleanly on headless environments without tkinter installed.
+        with mock.patch.dict(sys.modules, {"tkinter": None, "customtkinter": None}):
+            sys.modules.pop("validator_ui.layout_metrics", None)
+            metrics_mod = importlib.import_module("validator_ui.layout_metrics")
+            compute_treeview_rowheight = metrics_mod.compute_treeview_rowheight
 
         # 100% DPI (~15-16px linespace) -> comfortable >=30px row
         self.assertGreaterEqual(compute_treeview_rowheight(15), 30)

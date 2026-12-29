@@ -36,6 +36,8 @@ google:
     - "1010340002"
   # Use "productId:skuId" (e.g. "101002:1010020020") for per-user fallback support,
   # or bare "productId" when bulk directory prefetch covers the full tenant.
+  # Multiple entries sharing the same productId use OR semantics (user passes if they hold any listed SKU);
+  # distinct productIds use AND semantics.
   required_workspace_product_ids: []
   concurrency: 24
   max_retries: 4
@@ -57,4 +59,5 @@ sp_od:
   # Treat OneDrive URLs as personal sites under *-my.sharepoint.com/personal/...
   validate_onedrive_provisioning: true
   # Compare source OneDrive/SharePoint used bytes against target Google My Drive storageQuota.
+  # Applies in Full Per-User (deep_probe_mode: "per_user") mode only; skipped automatically in "off" and "per_ou".
   check_target_storage_quota: true

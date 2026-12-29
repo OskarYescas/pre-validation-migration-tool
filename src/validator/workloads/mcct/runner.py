@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from validator.auth.google_dwd import (
@@ -14,7 +14,7 @@ from validator.auth.google_dwd import (
     GoogleTokenProvider,
     acquire_google_token,
 )
-from validator.auth.msft_graph import MsftTokenProvider
+from validator.auth.msft_graph import MsftTokenProvider, make_cached_msft_headers_getter
 from validator.clients.http import HttpClient, HttpResponse
 from validator.core.checkpoint import CheckpointWriter, compute_file_sha256, load_checkpoint
 from validator.core.config import AppConfig
@@ -207,10 +207,9 @@ async def run_mcct_validation(
         report.finish()
         return report
 
-    # Dynamic auto-refreshing header getters so long 50K-100K+ runs never expire mid-flight.
-    async def _get_msft_headers() -> dict[str, str]:
-        tok = await asyncio.to_thread(msft_auth.get_access_token)
-        return {"Authorization": f"Bearer {tok}"}
+    # Dynamic auto-refreshing header getters so long 50K-100K+ runs never expire mid-flight
+    # while caching MSFT JWT expiry in memory (avoids thread-pool hops on every Graph request).
+    _get_msft_headers = make_cached_msft_headers_getter(msft_auth)
 
     async def _get_google_admin_headers() -> dict[str, str]:
         tok = await acquire_google_token(
@@ -370,6 +369,7 @@ async def run_mcct_validation(
         and len(valid_rows) >= config.msft.graph_batch_threshold
     )
     concurrency = min(config.msft.concurrency, config.google.concurrency)
+    msft_sem = asyncio.Semaphore(max(1, config.msft.concurrency))
 
     with ExitStack() as stack:
         ckpt_writer: CheckpointWriter | None = (
@@ -394,13 +394,17 @@ async def run_mcct_validation(
                 if cancel_event is not None and cancel_event.is_set():
                     return
                 folder_path = _pick(rr.raw_row, "Source MailFolder")
-                try:
-                    src_findings, dst_findings = await asyncio.gather(
-                        msft_validator.validate_user(
+                async def _src_task() -> list[Finding]:
+                    async with msft_sem:
+                        return await msft_validator.validate_user(
                             rr.source,
                             folder_path=folder_path,
                             prefetched_probes=prefetched_probes,
-                        ),
+                        )
+
+                try:
+                    src_findings, dst_findings = await asyncio.gather(
+                        _src_task(),
                         google_validator.validate_user(rr.target),
                     )
                     for f in src_findings:
@@ -466,11 +470,16 @@ async def run_mcct_validation(
                 1, sum(1 for s in config.mcct.enabled_services if s in SERVICE_PROBES)
             )
             users_per_batch = max(1, GRAPH_BATCH_LIMIT // probes_per_user)
+            waves = [
+                valid_rows[start : start + BATCH_WAVE_SIZE]
+                for start in range(0, len(valid_rows), BATCH_WAVE_SIZE)
+            ]
 
-            for start in range(0, len(valid_rows), BATCH_WAVE_SIZE):
+            async def _prefetch_wave_batch(
+                wave: list[RowResult],
+            ) -> dict[tuple[str, str], HttpResponse]:
                 if cancel_event is not None and cancel_event.is_set():
-                    break
-                wave = valid_rows[start : start + BATCH_WAVE_SIZE]
+                    return {}
                 wave_user_ids_raw: list[str] = []
                 for rr in wave:
                     u = msft_dir.lookup(rr.source)
@@ -488,14 +497,17 @@ async def run_mcct_validation(
                     _target: dict[tuple[str, str], HttpResponse] = wave_probes,
                 ) -> None:
                     try:
-                        res = await msft_validator.batch_probe_services(
-                            uids, cancel_event=cancel_event
-                        )
+                        async with msft_sem:
+                            res = await msft_validator.batch_probe_services(
+                                uids, cancel_event=cancel_event
+                            )
                         _target.update(res)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001
-                        _LOG.debug("MCCT $batch chunk failed; rows will fall back directly: %s", exc)
+                        _LOG.debug(
+                            "MCCT $batch chunk failed; rows will fall back directly: %s", exc
+                        )
 
                 await run_bounded(
                     sub_chunks,
@@ -503,9 +515,32 @@ async def run_mcct_validation(
                     concurrency=min(concurrency, 16),
                     cancel_event=cancel_event,
                 )
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                await _process_wave(wave, wave_probes)
+                return wave_probes
+
+            # Pipeline wave N+1's Graph $batch in the background while wave N executes row checks.
+            next_batch_task: asyncio.Task[dict[tuple[str, str], HttpResponse]] | None = (
+                asyncio.create_task(_prefetch_wave_batch(waves[0])) if waves else None
+            )
+            try:
+                for idx, wave in enumerate(waves):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    assert next_batch_task is not None
+                    wave_probes = await next_batch_task
+                    next_batch_task = None
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if idx + 1 < len(waves):
+                        next_batch_task = asyncio.create_task(
+                            _prefetch_wave_batch(waves[idx + 1])
+                        )
+                    await _process_wave(wave, wave_probes)
+            finally:
+                if next_batch_task is not None:
+                    if not next_batch_task.done():
+                        next_batch_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await next_batch_task
         else:
             await _process_wave(valid_rows, None)
 
